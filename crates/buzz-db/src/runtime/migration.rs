@@ -1200,7 +1200,12 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 113);
+        assert_eq!(migrations.len(), 114);
+        assert_eq!(migrations[113].version, 114);
+        assert!(migrations[113]
+            .sql
+            .as_str()
+            .contains("ALTER TABLE event_mentions ADD COLUMN read_at TIMESTAMPTZ"));
         assert_eq!(migrations[112].version, 113);
         assert!(migrations[112]
             .sql
