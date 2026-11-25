@@ -1230,10 +1230,8 @@ mod postgres_tests {
             strip_sql_comments(migrations[105].sql.as_str()).contains("CREATE TABLE search_outbox")
         );
         assert_eq!(migrations[104].version, 105);
-        assert!(migrations[104]
-            .sql
-            .as_str()
-            .contains("CREATE TABLE thread_heads"));
+        assert!(strip_sql_comments(migrations[104].sql.as_str())
+            .contains("ADD COLUMN finished BOOLEAN NOT NULL DEFAULT true;"));
         assert_eq!(migrations[103].version, 104);
         let event_table_drops = strip_sql_comments(migrations[103].sql.as_str());
         assert!(event_table_drops
@@ -1905,6 +1903,8 @@ mod postgres_tests {
             "media_publications",
             "search_outbox",
             "search_backfill",
+            "channel_heads",
+            "thread_heads",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
             .iter()
@@ -3504,10 +3504,10 @@ mod postgres_tests {
             .sql
             .as_str();
         assert!(through_message.contains("DROP COLUMN threads_through_timestamp"));
-        // 0089 adds the activity columns and lets a frontier have no position.
+        // 0112 adds the activity columns and lets a frontier have no position.
         let activity = MIGRATOR
             .iter()
-            .find(|m| m.version == 89)
+            .find(|m| m.version == 112)
             .expect("activity migration")
             .sql
             .as_str();
@@ -4992,7 +4992,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains(
+                "(missing=channel_heads,search_backfill,search_outbox,thread_heads, unknown=)"
+            ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
@@ -5081,7 +5083,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains(
+                "(missing=channel_heads,search_backfill,search_outbox,thread_heads, unknown=)"
+            ),
             "deletion must accept the catalog before the drop: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
