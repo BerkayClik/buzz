@@ -881,6 +881,9 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     return;
                 }
                 auth_ctx.agent_owner_pubkey = Some(owner);
+                if let Some(ref tag_json) = auth_tag_json {
+                    conn.nip_fi_gate.set_nip_oa_auth_tag(tag_json.clone());
+                }
             }
 
             // Bind, then take the final ban/membership decision (see

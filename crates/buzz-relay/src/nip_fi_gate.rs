@@ -91,6 +91,11 @@ pub(crate) struct SessionAdmissionGate {
     ///
     /// `None` means off-mode: no deadline, gate never self-expires.
     pub deadline: Option<DateTime<Utc>>,
+    /// Durable storage clock instant `(secs, nanos)` sampled no later than the
+    /// NIP-FI deny-set check for this connection (NIP-FI §Deferred actions).
+    admission_time: Option<(i64, i32)>,
+    /// NIP-OA `auth` tag JSON that proved the agent's owner at NIP-42 AUTH, if any.
+    nip_oa_auth_tag: std::sync::Mutex<Option<String>>,
     phase: Arc<RwLock<SessionPhase>>,
     cancel: CancellationToken,
 }
@@ -98,8 +103,19 @@ pub(crate) struct SessionAdmissionGate {
 impl SessionAdmissionGate {
     /// Create a gate with the given deadline.
     pub(crate) fn new(deadline: DateTime<Utc>, cancel: CancellationToken) -> Arc<Self> {
+        Self::new_with_admission_time(deadline, None, cancel)
+    }
+
+    /// Create a gate with the given deadline and durable-storage admission time.
+    pub(crate) fn new_with_admission_time(
+        deadline: DateTime<Utc>,
+        admission_time: Option<(i64, i32)>,
+        cancel: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             deadline: Some(deadline),
+            admission_time,
+            nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,
         })
@@ -110,9 +126,31 @@ impl SessionAdmissionGate {
     pub(crate) fn off_mode(cancel: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             deadline: None,
+            admission_time: None,
+            nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,
         })
+    }
+
+    /// The durable-storage admission time `(secs, nanos)` sampled for this
+    /// connection under NIP-FI §Deferred actions, if any.
+    pub(crate) fn admission_time(&self) -> Option<(i64, i32)> {
+        self.admission_time
+    }
+
+    /// Record the NIP-OA `auth` tag JSON that proved the agent's owner at
+    /// NIP-42 AUTH, so deferred actions can evaluate its `created_at` bounds
+    /// against `T` (NIP-SL §Acceptance checks).
+    pub(crate) fn set_nip_oa_auth_tag(&self, tag_json: String) {
+        if let Ok(mut guard) = self.nip_oa_auth_tag.lock() {
+            *guard = Some(tag_json);
+        }
+    }
+
+    /// The recorded NIP-OA `auth` tag JSON from NIP-42 AUTH, if any.
+    pub(crate) fn nip_oa_auth_tag(&self) -> Option<String> {
+        self.nip_oa_auth_tag.lock().ok().and_then(|g| g.clone())
     }
 
     /// Acquire an effect permit.

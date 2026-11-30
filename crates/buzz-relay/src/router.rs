@@ -1067,8 +1067,25 @@ async fn nip11_or_ws_handler(
             // Capture the upgrade instant here — before the on_upgrade callback
             // fires — so the NIP-FI session partition is rooted at the HTTP
             // handshake, not the post-community-active-check instant.
-            // [FI-TRACE-LEASE-BOUND]
-            let connection_time = chrono::Utc::now();
+            // Under NIP-FI §Deferred actions, sample from the durable storage
+            // clock no later than the deny-set check so skew between processes
+            // cannot leave an admission unfenced.
+            // [FI-TRACE-LEASE-BOUND, FI-TRACE-DEFERRED-ACTIONS]
+            let connection_time =
+                if nip_fi_assertion.is_some() && state.config.nip_fi.deferred_actions_enabled {
+                    match state.db.storage_clock_now().await {
+                        Ok((secs, nanos)) => {
+                            chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos as u32)
+                                .unwrap_or_else(chrono::Utc::now)
+                        }
+                        Err(_) => {
+                            return http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
+                                .into_response();
+                        }
+                    }
+                } else {
+                    chrono::Utc::now()
+                };
             let shadow = shadow_assertion.map(|(a, community)| {
                 crate::nip_fi_shadow_session::ShadowSession::start(
                     &state,
@@ -2681,6 +2698,8 @@ mod tests {
             max_connection_lifetime_secs: 3600,
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
+            deferred_actions_enabled: false,
+            deferred_disconnect_capacity_per_issuer: 0,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -4553,6 +4572,8 @@ mod tests {
             command_configs: vec![],
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
+            deferred_actions_enabled: false,
+            deferred_disconnect_capacity_per_issuer: 0,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of

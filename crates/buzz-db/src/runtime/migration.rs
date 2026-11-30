@@ -51,8 +51,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107) and upload lease attribution (0111).
-    for version in [106, 107, 111] {
+    // Tenant tables (0106, 0107, 0112) and upload lease attribution (0111).
+    for version in [106, 107, 111, 112] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -691,6 +691,7 @@ mod postgres_tests {
             "operator_listener_pubkeys",
             "operator_listener_outbox",
             "community_auth_upgrades",
+            "nip_fi_disconnects",
         ] {
             if normalized[insert_pos..].contains(&format!("'{value}'")) {
                 globals.insert(value.to_owned());
@@ -1200,7 +1201,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations[111].version, 112);
+        assert!(strip_sql_comments(migrations[111].sql.as_str())
+            .contains("CREATE TABLE scheduled_sends"));
         assert_eq!(migrations[110].version, 111);
         assert!(migrations[110]
             .sql
@@ -1891,6 +1895,7 @@ mod postgres_tests {
             "nip_fi_profile_heads",
             "media_uploaders",
             "media_publications",
+            "scheduled_sends",
             "search_outbox",
             "search_backfill",
         ];
@@ -3954,6 +3959,8 @@ mod postgres_tests {
             "media_uploaders",
             "audit_log",
             "media_publications",
+            "scheduled_sends",
+            "nip_fi_disconnects",
             "relay_members",
             "relay_admin_actions",
             "relay_admin_outbox",
@@ -4045,6 +4052,8 @@ mod postgres_tests {
             "community_auth_upgrades",
             "community_serving_write_leases",
             "entity_deletion_requests",
+            "scheduled_sends",
+            "nip_fi_disconnects",
             "entity_deletion_stage_history",
             "user_deletion_fences",
             "entity_deletion_approvals",

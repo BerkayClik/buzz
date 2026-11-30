@@ -720,6 +720,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         relay_keypair,
         media_storage,
     );
+    app_state.feature_flags = Arc::clone(&feature_flags);
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle
@@ -1364,6 +1365,12 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         });
     }
+
+    // NIP-SL: every process releases due schedules. The conditional update
+    // that ends a schedule decides which process sends its message.
+    tokio::spawn(buzz_relay::handlers::scheduled_release::run(Arc::clone(
+        &state,
+    )));
 
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(

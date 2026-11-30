@@ -336,6 +336,9 @@ pub(crate) struct NipFiAdmission<X = ()> {
     proven_pubkey: PublicKey,
     /// The verified federation assertion (Some in Enforce mode, None in Off).
     assertion: Option<VerifiedAssertion>,
+    /// Durable storage clock instant `(secs, nanos)` sampled no later than the
+    /// deny-set check for this HTTP admission (NIP-FI §Deferred actions).
+    admission_time: Option<(i64, i32)>,
     /// Caller-supplied side-data from the NIP-98 extraction closure.
     extra: X,
     /// False for a dev-mode `X-Pubkey` identity, which nothing signed.
@@ -368,6 +371,12 @@ impl<X> NipFiAdmission<X> {
     #[allow(dead_code)]
     pub(crate) fn assertion(&self) -> Option<&VerifiedAssertion> {
         self.assertion.as_ref()
+    }
+
+    /// Durable storage clock instant `(secs, nanos)` sampled no later than the
+    /// deny-set check for this HTTP admission (NIP-FI §Deferred actions).
+    pub(crate) fn admission_time(&self) -> Option<(i64, i32)> {
+        self.admission_time
     }
 
     /// The owner named by a verified agent assertion (Enforce only). It
@@ -503,12 +512,30 @@ where
         return Ok(NipFiAdmission {
             proven_pubkey: proof.pubkey,
             assertion: None,
+            admission_time: None,
             extra: proof.extra,
             signed: proof.signed,
         });
     }
 
     let community = resolve_for_admission(communities, headers).await;
+    // NIP-FI §Deferred actions: read the admission's time from the durable
+    // storage clock no later than the deny-set check.
+    let admission_time =
+        if let Some(st) = owner_state.filter(|s| s.config.nip_fi.deferred_actions_enabled) {
+            match st.db.storage_clock_now().await {
+                Ok(t) => Some(t),
+                Err(_) => {
+                    slot.attempt(AuthMethod::NipFi, None, false);
+                    slot.finish(AuthResult::Denied(
+                        crate::access::AuthReason::AuthorizationUnavailable,
+                    ));
+                    return Err(http_denial(DenialClass::AuthorizationUnavailable));
+                }
+            }
+        } else {
+            None
+        };
     // Every denial names the verified NIP-98 key, as shadow's does.
     let signed = std::cell::Cell::new(None);
     let extract_nip98 = || {
@@ -581,6 +608,7 @@ where
     Ok(NipFiAdmission {
         proven_pubkey: proof.pubkey,
         assertion: Some(assertion),
+        admission_time,
         extra: proof.extra,
         signed: proof.signed,
     })
@@ -951,6 +979,7 @@ mod tests {
             let admission = NipFiAdmission {
                 proven_pubkey: any_pubkey(),
                 assertion: None,
+                admission_time: None,
                 extra: (),
                 signed,
             };

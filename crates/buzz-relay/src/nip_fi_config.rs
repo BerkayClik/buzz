@@ -302,7 +302,19 @@ pub struct NipFiRelayConfig {
     /// `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`: an enforce pod also receives
     /// and restores disconnects accepted by shadow pods.  Enforce mode only.
     pub accept_shadow_disconnects: bool,
+    /// `BUZZ_NIP_FI_DEFERRED_ACTIONS`: whether this relay applies NIP-FI
+    /// §Deferred actions (durable Postgres disconnect records, Postgres
+    /// admission clock, atomic disconnect+cancel). Defaults to `true` in
+    /// production; `false` in DB-less unit test fixtures.
+    pub deferred_actions_enabled: bool,
+    /// `BUZZ_NIP_FI_DEFERRED_DISCONNECT_CAPACITY`: per-issuer cap on durable
+    /// deferred-action disconnect records in `nip_fi_disconnects` (independent
+    /// of the deny-set cap and of other issuers).
+    pub deferred_disconnect_capacity_per_issuer: i64,
 }
+
+/// Default per-issuer cap on durable NIP-FI deferred-action disconnect records.
+pub const DEFAULT_DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER: i64 = 50_000;
 
 impl NipFiRelayConfig {
     /// Parse NIP-FI relay configuration from the process environment.
@@ -314,6 +326,9 @@ impl NipFiRelayConfig {
         let enforce_percent = parse_enforce_percent()?;
         let accept_shadow_disconnects =
             crate::config::parse_bool("BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS", false)?;
+        let deferred_actions_enabled =
+            crate::config::parse_bool("BUZZ_NIP_FI_DEFERRED_ACTIONS", true)?;
+        let deferred_disconnect_capacity_per_issuer = parse_deferred_disconnect_capacity()?;
         if accept_shadow_disconnects && mode != NipFiMode::Enforce {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS requires BUZZ_NIP_FI_MODE=enforce"
@@ -349,6 +364,8 @@ impl NipFiRelayConfig {
                 profile_policies: Vec::new(),
                 enforce_percent,
                 accept_shadow_disconnects,
+                deferred_actions_enabled,
+                deferred_disconnect_capacity_per_issuer,
             });
         }
 
@@ -568,8 +585,37 @@ impl NipFiRelayConfig {
             profile_policies,
             enforce_percent,
             accept_shadow_disconnects,
+            deferred_actions_enabled,
+            deferred_disconnect_capacity_per_issuer,
         })
     }
+}
+
+fn parse_deferred_disconnect_capacity() -> Result<i64, ConfigError> {
+    let raw = match std::env::var("BUZZ_NIP_FI_DEFERRED_DISCONNECT_CAPACITY") {
+        Ok(v) => v,
+        Err(std::env::VarError::NotPresent) => {
+            return Ok(DEFAULT_DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER);
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(ConfigError::InvalidValue(
+                "BUZZ_NIP_FI_DEFERRED_DISCONNECT_CAPACITY is not valid UTF-8".to_string(),
+            ));
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER);
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            ConfigError::InvalidValue(format!(
+                "BUZZ_NIP_FI_DEFERRED_DISCONNECT_CAPACITY must be a positive integer; got {raw:?}"
+            ))
+        })
 }
 
 /// Parse and validate `BUZZ_NIP_FI_COMMUNITIES` against `registry`.
@@ -685,6 +731,15 @@ impl NipFiRelayConfig {
     pub(crate) fn effective_mode(&self, community_id: uuid::Uuid, stored: bool) -> NipFiMode {
         self.mode
             .with_requirement(self.policy_required(community_id, stored))
+    }
+
+    /// Effective per-issuer cap on durable deferred-action disconnect records.
+    pub(crate) fn deferred_disconnect_capacity(&self) -> i64 {
+        if self.deferred_disconnect_capacity_per_issuer > 0 {
+            self.deferred_disconnect_capacity_per_issuer
+        } else {
+            DEFAULT_DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER
+        }
     }
 }
 
@@ -1003,6 +1058,8 @@ mod tests {
             profile_policies: Vec::new(),
             enforce_percent,
             accept_shadow_disconnects: false,
+            deferred_actions_enabled: false,
+            deferred_disconnect_capacity_per_issuer: 0,
         }
     }
 

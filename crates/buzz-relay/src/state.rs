@@ -1755,6 +1755,10 @@ pub struct AppState {
     pub nip_fi_publish_tasks: tokio_util::task::TaskTracker,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
+
+    /// The process feature flags. Declared defaults until `main.rs` installs
+    /// the provider chosen at startup.
+    pub feature_flags: Arc<crate::feature_flags::FeatureFlags>,
 }
 
 impl AppState {
@@ -2010,6 +2014,10 @@ impl AppState {
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
+            feature_flags: Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                "static",
+                Arc::new(buzz_feature_flags::StaticEvaluator),
+            )),
         };
         (
             state,
@@ -3814,6 +3822,9 @@ pub(crate) mod tests {
         .await)
             .clone();
         state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);
+        let mut config = (*state.config).clone();
+        config.nip_fi.deferred_actions_enabled = false;
+        state.config = Arc::new(config);
         Arc::new(state)
     }
 

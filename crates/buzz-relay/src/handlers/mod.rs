@@ -75,6 +75,14 @@ pub mod req;
 mod schedule_privacy_postgres_tests;
 #[cfg(test)]
 mod search_backend_postgres_tests;
+/// NIP-SL release of due schedules.
+pub mod scheduled_release;
+#[cfg(test)]
+mod scheduled_release_postgres_tests;
+/// NIP-SL scheduled sends.
+pub(crate) mod scheduled_send;
+#[cfg(test)]
+mod scheduled_send_postgres_tests;
 /// NIP-29 and NIP-25 side-effect handlers.
 pub mod side_effects;
 mod solo_member_role;

@@ -27,7 +27,7 @@ fn signed(keys: &Keys, kind: u32, content: &str, tags: &[&[&str]]) -> Event {
 /// Stored schedule events reach their author and nobody else through REQ,
 /// COUNT, the bridge, search and live delivery, whether a filter names their
 /// kind, mixes it with a public kind or looks them up by id. Search returns
-/// them to nobody. Ingest refuses both kinds from clients.
+/// them to nobody. Ingest refuses a status from a client.
 /// Mutation: drop 30360 from `AUTHOR_ONLY_KINDS`, or 30361 from
 /// `RESULT_GATED_KINDS` → RED (the outsider reads and receives them). Drop the
 /// kind exclusion from the search query → RED on the desired-state schema
@@ -66,17 +66,12 @@ async fn schedule_events_reach_only_their_author() {
         &status_tags,
     );
 
-    // This release stores no schedules: clients can write neither kind.
+    // Only the relay writes a status.
     let forged = signed(&author, KIND_SCHEDULE_STATUS, &word, &status_tags);
-    for (event, refusal) in [
-        (instruction.clone(), "restricted: unknown event kind"),
-        (forged, "restricted: relay-only kind"),
-    ] {
-        match ingest_event(&f.state, &f.tenant, event, http_auth(&author)).await {
-            Err(IngestError::Rejected(message)) => assert_eq!(message, refusal),
-            Err(error) => panic!("expected {refusal}, got {error:?}"),
-            Ok(_) => panic!("expected {refusal}, got an accepted event"),
-        }
+    match ingest_event(&f.state, &f.tenant, forged, http_auth(&author)).await {
+        Err(IngestError::Rejected(message)) => assert_eq!(message, "restricted: relay-only kind"),
+        Err(error) => panic!("expected a relay-only refusal, got {error:?}"),
+        Ok(_) => panic!("expected a relay-only refusal, got an accepted event"),
     }
 
     // A public message by the same author, as the control.

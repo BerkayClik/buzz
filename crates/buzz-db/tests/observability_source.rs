@@ -4155,10 +4155,14 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 10] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 11] = [
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",
+    ),
+    (
+        "store/scheduled_send.rs: async fn delete_schedule_event(",
+        "NIP-SL private schedule kinds 30360 and 30361 are never searchable",
     ),
     (
         "store/event_deletion.rs: pub(crate) async fn remove_coordinate_versions_in_tx(",

@@ -1932,6 +1932,19 @@ pub async fn soft_delete_channel_capturing_members(
     community_id: CommunityId,
     channel_id: Uuid,
 ) -> Result<Option<DeletedChannel>> {
+    soft_delete_channel_capturing_members_with_schedule_tag(pool, community_id, channel_id, None)
+        .await
+}
+
+/// Soft-delete `channel_id`, capturing its active members and (when
+/// `schedule_channel_tag` is given) cancelling its pending NIP-SL scheduled
+/// sends in the same admitted transaction.
+pub async fn soft_delete_channel_capturing_members_with_schedule_tag(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    schedule_channel_tag: Option<(&[u8; 32], i64)>,
+) -> Result<Option<DeletedChannel>> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community_id,
@@ -1960,6 +1973,16 @@ pub async fn soft_delete_channel_capturing_members(
     .fetch_all(writer.tx.conn())
     .await?;
     soft_delete_on(&mut writer).await?;
+    drop(writer);
+    if let Some((tag, now)) = schedule_channel_tag {
+        crate::scheduled_send::cancel_schedules_in_transaction(
+            &mut tx,
+            crate::scheduled_send::CancelTarget::Channel(tag),
+            "channel_deleted",
+            now,
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(Some(DeletedChannel {
         channel_type,
@@ -2417,6 +2440,23 @@ impl Db {
         channel_id: Uuid,
     ) -> Result<Option<DeletedChannel>> {
         soft_delete_channel_capturing_members(&self.pool, community_id, channel_id).await
+    }
+
+    /// Soft-delete `channel_id`, capturing its active members and cancelling
+    /// its pending NIP-SL scheduled sends in the same admitted transaction.
+    pub async fn soft_delete_channel_capturing_members_with_schedule_tag(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        schedule_channel_tag: Option<(&[u8; 32], i64)>,
+    ) -> Result<Option<DeletedChannel>> {
+        soft_delete_channel_capturing_members_with_schedule_tag(
+            &self.pool,
+            community_id,
+            channel_id,
+            schedule_channel_tag,
+        )
+        .await
     }
 
     /// Archive ephemeral channels whose TTL deadline has passed.

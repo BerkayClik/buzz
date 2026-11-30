@@ -133,8 +133,57 @@ pub async fn disconnect(
 
     match result {
         Ok(cmd) => {
-            // ── Deny entry inserted; close sessions synchronously ─────────
             let pubkey_bytes = cmd.target_pubkey.to_bytes();
+            // NIP-FI §Deferred actions: after step 7 succeeds, commit the
+            // durable disconnect record and cancel all fenced pending deferred
+            // actions across all communities BEFORE closing any connection or
+            // answering 200. On failure or capacity, reject 503 and close no
+            // sessions. [FI-TRACE-DEFERRED-ACTIONS]
+            if state.config.nip_fi.deferred_actions_enabled
+                && !state.config.nip_fi.mode.observes_only()
+            {
+                let revoke_through = match cmd.scope {
+                    buzz_auth::DenyScope::WholeKey => None,
+                    buzz_auth::DenyScope::IssuedThrough(c) => Some(c),
+                };
+                let until_secs = cmd.until.timestamp();
+                let until_nanos = cmd.until.timestamp_subsec_nanos() as i32;
+                let max_conn_lifetime = state.config.nip_fi.max_connection_lifetime_secs as i64;
+                let capacity = state.config.nip_fi.deferred_disconnect_capacity();
+                match state
+                    .db
+                    .record_nip_fi_disconnect_and_cancel(
+                        &cmd.caller_iss,
+                        &pubkey_bytes,
+                        revoke_through,
+                        until_secs,
+                        until_nanos,
+                        max_conn_lifetime,
+                        capacity,
+                    )
+                    .await
+                {
+                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded { .. }) => {}
+                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {
+                        warn!("nip-fi disconnect: deferred disconnect record capacity exceeded — no sessions closed");
+                        return plain_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "disconnect not recorded\n",
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "nip-fi disconnect: failed to commit deferred disconnect record: {e}"
+                        );
+                        return plain_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "disconnect not recorded\n",
+                        );
+                    }
+                }
+            }
+
+            // ── Deny entry inserted; close sessions synchronously ─────────
             // Issuer-scoped: the deny entry is keyed by (caller_iss, k), so only
             // sessions admitted under caller_iss are closed. [FI-TRACE-DENY-SET]
             // Shadow keeps the deny entry but closes nothing.
@@ -2251,6 +2300,8 @@ mod route_integration_tests {
             command_configs: cmd_configs.clone(),
             max_connection_lifetime_secs: 3600,
             communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
+            deferred_actions_enabled: false,
+            deferred_disconnect_capacity_per_issuer: 0,
         };
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
@@ -5135,6 +5186,8 @@ mod route_integration_tests {
                 command_configs: command_configs.clone(),
                 max_connection_lifetime_secs: 3600,
                 communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
+                deferred_actions_enabled: false,
+                deferred_disconnect_capacity_per_issuer: 0,
             };
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());

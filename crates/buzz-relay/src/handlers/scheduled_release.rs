@@ -1,0 +1,519 @@
+//! NIP-SL release: sending the schedules whose time has come, and storing the
+//! statuses of the schedules the relay cancelled.
+//!
+//! Every relay process runs [`run`], and the processes do not coordinate. A
+//! schedule ends by one conditional update of its row, so the process that
+//! lands the update sends the message and the others find nothing to change.
+//! The claim a process takes first only keeps the others from repeating its
+//! work, and spaces the attempts at a release that has to wait.
+
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::time::Duration;
+
+use buzz_auth::LimitType;
+use buzz_core::{StoredEvent, TenantContext};
+use buzz_db::scheduled_send::{CancelTarget, DueSchedule, PendingSchedule, ScheduleState};
+use buzz_db::DbError;
+use buzz_feature_flags::BooleanFlag;
+use nostr::{Event, PublicKey};
+use tracing::{error, warn};
+use uuid::Uuid;
+
+use super::ingest::{BanRefusal, ChannelWrite, IngestError};
+use super::scheduled_send::{
+    channel_tag, deliver, enabled, open_scheduled_message, parse_instruction, status_event,
+    verify_scheduled_message_owner, Form, Instruction, Limits, Outcome,
+};
+use crate::state::AppState;
+
+/// Per-community switch for releasing schedules. While it is off the relay
+/// sends nothing, and a schedule that passes its release window ends as
+/// missed.
+pub const RELEASING_FLAG: BooleanFlag =
+    BooleanFlag::new("buzz.relay.scheduled-sends.releasing", false);
+
+/// Time between passes over the due schedules.
+const PASS_EVERY: Duration = Duration::from_secs(1);
+/// Time before the next pass when one could not read the schedules.
+const FAILED_PASS_PAUSE: Duration = Duration::from_secs(30);
+/// Schedules read at a time.
+const PAGE: i64 = 100;
+/// Passes between retention sweeps.
+const RETENTION_EVERY: u32 = 600;
+/// A release that has to wait is tried again after as long as it has already
+/// waited since its time, within these bounds, in seconds.
+const RETRY_SECS: RangeInclusive<i64> = 5..=120;
+
+/// The schedule a release ends when it stores the message.
+pub(crate) struct Release<'a> {
+    /// The pending generation being released.
+    pub schedule: PendingSchedule<'a>,
+    /// Its `sent` status.
+    pub status: &'a Event,
+    /// The end time to record, seconds.
+    pub now: i64,
+}
+
+/// Why a release cannot be decided now. The schedule stays pending and a
+/// later pass takes it up again.
+type Later = String;
+
+fn later(error: DbError) -> Later {
+    format!("database error: {}", error.kind())
+}
+
+fn count(outcome: &'static str) {
+    metrics::counter!("buzz_scheduled_sends_total", "outcome" => outcome).increment(1);
+}
+
+/// Store a released `message` and end its schedule as sent, in one
+/// transaction. Returns the stored message, whether it was new, and the DM
+/// snapshots to dispatch, or `None` when the schedule is no longer pending at
+/// the released generation; nothing is stored then.
+pub(crate) async fn store(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    message: &Event,
+    channel: Option<Uuid>,
+    dm: Option<Uuid>,
+    thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
+    release: &Release<'_>,
+) -> Result<Option<(StoredEvent, bool, Vec<StoredEvent>)>, IngestError> {
+    let internal =
+        |error: DbError| IngestError::Internal(format!("error: database error: {}", error.kind()));
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(tenant.community())
+        .await
+        .map_err(internal)?;
+    // The message goes first, so that a release takes the channel's rows
+    // before the schedule's, as a channel deletion that cancels schedules does.
+    let (stored, inserted, snapshots) = match dm {
+        Some(dm) => super::side_effects::persist_dm_message_in_transaction(
+            &mut tx,
+            state,
+            message,
+            dm,
+            thread_meta,
+        )
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: DM message write failed: {e}")))?,
+        None => {
+            let (stored, inserted) =
+                buzz_db::event::insert_event_with_thread_metadata_in_transaction(
+                    &mut tx,
+                    message,
+                    channel,
+                    thread_meta,
+                )
+                .await
+                .map_err(internal)?;
+            (stored, inserted, Vec::new())
+        }
+    };
+    let sent = buzz_db::scheduled_send::mark_schedule_sent_in_transaction(
+        &mut tx,
+        &release.schedule,
+        message.id.as_bytes(),
+        release.status,
+        release.now,
+    )
+    .await
+    .map_err(internal)?;
+    if !sent {
+        return Ok(None);
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(Some((stored, inserted, snapshots)))
+}
+
+/// Release due schedules until the process stops. Intended for `tokio::spawn`.
+pub async fn run(state: Arc<AppState>) {
+    let clock = || chrono::Utc::now().timestamp();
+    let mut pass: u32 = 0;
+    loop {
+        let retention = pass.is_multiple_of(RETENTION_EVERY);
+        pass = pass.wrapping_add(1);
+        let pause = match run_pass(&state, &clock, retention).await {
+            Ok(()) => PASS_EVERY,
+            Err(e) => {
+                error!("scheduled send pass failed: {e}");
+                FAILED_PASS_PAUSE
+            }
+        };
+        tokio::time::sleep(pause).await;
+    }
+}
+
+async fn run_pass(
+    state: &Arc<AppState>,
+    clock: &(dyn Fn() -> i64 + Sync),
+    retention: bool,
+) -> Result<(), DbError> {
+    release_due(state, clock).await?;
+    publish_cancellations(state, clock()).await?;
+    if retention {
+        let (limits, now) = (Limits::RECOMMENDED, clock());
+        state
+            .db
+            .expire_schedules(now - limits.text_retention, now - limits.status_retention)
+            .await?;
+    }
+    Ok(())
+}
+
+/// One pass over the schedules that are due at `clock()`.
+pub(crate) async fn release_due(
+    state: &Arc<AppState>,
+    clock: &(dyn Fn() -> i64 + Sync),
+) -> Result<(), DbError> {
+    let mut after = None;
+    loop {
+        let page = state
+            .db
+            .due_schedules(clock(), after.as_ref(), PAGE)
+            .await?;
+        for due in &page {
+            if let Err(reason) = release(state, due, clock()).await {
+                count("deferred");
+                warn!(community = %due.community_id, "scheduled send deferred: {reason}");
+            }
+        }
+        if (page.len() as i64) < PAGE {
+            return Ok(());
+        }
+        after = page.into_iter().last();
+    }
+}
+
+/// Store the status of each schedule the relay cancelled, up to one page.
+pub(crate) async fn publish_cancellations(state: &Arc<AppState>, now: i64) -> Result<(), DbError> {
+    for cancelled in state.db.schedules_awaiting_status(PAGE).await? {
+        let schedule = PendingSchedule {
+            author: &cancelled.author,
+            schedule_id: &cancelled.schedule_id,
+            generation: cancelled.generation,
+        };
+        let tenant = TenantContext::resolved(cancelled.community_id, cancelled.host.clone());
+        let stored = async {
+            let status = status(state, &schedule, Outcome::Cancelled(&cancelled.reason), now)?;
+            let stored = state
+                .db
+                .store_cancellation_status(
+                    cancelled.community_id,
+                    schedule.author,
+                    schedule.schedule_id,
+                    &status,
+                )
+                .await
+                .map_err(later)?;
+            Ok::<_, Later>(stored.then_some(status))
+        };
+        match stored.await {
+            Ok(Some(status)) => {
+                deliver(&tenant, state, &status).await;
+                count("cancelled");
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                warn!(community = %cancelled.community_id, "schedule status deferred: {reason}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sign the status of `schedule`.
+fn status(
+    state: &AppState,
+    schedule: &PendingSchedule<'_>,
+    outcome: Outcome<'_>,
+    now: i64,
+) -> Result<Event, Later> {
+    let author = PublicKey::from_slice(schedule.author).map_err(|e| e.to_string())?;
+    status_event(
+        &state.relay_keypair,
+        &author,
+        schedule.schedule_id,
+        schedule.generation,
+        outcome,
+        now.max(0) as u64,
+        Limits::RECOMMENDED.status_retention,
+    )
+    .map_err(|e| format!("status signing failed: {e}"))
+}
+
+/// End `schedule` without sending its message: as `failed` for `reason`, or
+/// as `missed` when there is none.
+async fn end_unsent(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    schedule: &PendingSchedule<'_>,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<(), Later> {
+    let (ended, outcome) = match reason {
+        Some(reason) => (ScheduleState::Failed, Outcome::Failed(reason)),
+        None => (ScheduleState::Missed, Outcome::Missed),
+    };
+    let status = status(state, schedule, outcome, now)?;
+    let applied = state
+        .db
+        .end_schedule(
+            tenant.community(),
+            schedule,
+            ended,
+            reason,
+            &status,
+            Limits::RECOMMENDED.max_pending,
+            now,
+        )
+        .await
+        .map_err(later)?;
+    if applied {
+        deliver(tenant, state, &status).await;
+        count(ended.as_str());
+    }
+    Ok(())
+}
+
+/// Take up one due schedule: send its message, end it unsent, or leave it for
+/// a later pass.
+pub(super) async fn release(
+    state: &Arc<AppState>,
+    due: &DueSchedule,
+    now: i64,
+) -> Result<(), String> {
+    let limits = Limits::RECOMMENDED;
+    let community = due.community_id;
+    let tenant = TenantContext::resolved(community, due.host.clone());
+    let schedule = PendingSchedule {
+        author: &due.author,
+        schedule_id: &due.schedule_id,
+        generation: due.generation,
+    };
+    // The window closes whether or not the community is releasing.
+    if now > due.not_before + limits.release_window {
+        return end_unsent(state, &tenant, &schedule, None, now).await;
+    }
+    if !enabled(state, RELEASING_FLAG, community) {
+        return Ok(());
+    }
+    // No hold outlasts the window, so a schedule is missed when it closes.
+    let retry_in = (now - due.not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end());
+    let held_until = (now + retry_in).min(due.not_before + limits.release_window + 1);
+    if !state
+        .db
+        .claim_schedule(community, &schedule, now, held_until)
+        .await
+        .map_err(later)?
+    {
+        return Ok(());
+    }
+
+    let instruction = state
+        .db
+        .get_event_by_id_for_event_write(community, &due.instruction_id)
+        .await
+        .map_err(later)?
+        .ok_or("the instruction is not stored")?;
+    let Ok(Instruction {
+        form: Form::Active { not_before },
+        ..
+    }) = parse_instruction(&instruction.event, limits.max_content_len)
+    else {
+        return Err("the stored instruction is not an active one".into());
+    };
+    let (message, channel) = open_scheduled_message(&instruction.event, not_before)
+        .map_err(|reason| format!("the instruction does not open: {reason}"))?;
+
+    // NIP-SL §Acceptance checks: use the owner stored with the send for
+    // release-time owner ban/timeout checks and inner message `auth` tag
+    // verification against `T`.
+    let due_owner: Option<[u8; 32]> = due
+        .owner
+        .as_deref()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    let due_owner_pk = due_owner
+        .as_ref()
+        .and_then(|bytes| PublicKey::from_slice(bytes).ok());
+    if verify_scheduled_message_owner(&message, due_owner_pk, None, not_before as u64).is_err() {
+        return end_unsent(state, &tenant, &schedule, Some("rejected"), now).await;
+    }
+    if let Some(owner_bytes) = due_owner {
+        let owner_restriction = state
+            .restriction_state_cached(community, &owner_bytes)
+            .await
+            .map_err(later)?;
+        if owner_restriction.banned {
+            return cancel(
+                state,
+                community,
+                CancelTarget::Pubkey(&owner_bytes),
+                "banned",
+                now,
+            )
+            .await;
+        }
+        if owner_restriction
+            .muted_until
+            .is_some_and(|until| until > chrono::Utc::now())
+        {
+            return end_unsent(state, &tenant, &schedule, Some("restricted"), now).await;
+        }
+    }
+
+    // The author's message rate limit, as a live session meets it.
+    let rates = &state.auth.config().rate_limits;
+    let is_agent = due_owner.is_some()
+        || state
+            .db
+            .get_agent_channel_policy(community, &due.author)
+            .await
+            .map_err(later)?
+            .is_some_and(|(_, owner)| owner.is_some());
+    let per_minute = if is_agent {
+        rates.agent_standard_messages_per_min
+    } else {
+        rates.human_messages_per_min
+    };
+    crate::admission::check_principal(
+        state.admission_rate_limiter.as_ref(),
+        &tenant,
+        &message.pubkey,
+        LimitType::Messages,
+        60,
+        per_minute,
+    )
+    .await
+    .map_err(|e| format!("message rate limit: {e:?}"))?;
+
+    let sent = status(state, &schedule, Outcome::Sent(&message.id), now)?;
+    let release = Release {
+        schedule,
+        status: &sent,
+        now,
+    };
+    match super::ingest::release_scheduled_message(state, &tenant, message.clone(), &release).await
+    {
+        Ok(result) if result.accepted => {
+            deliver(&tenant, state, &sent).await;
+            count("sent");
+            Ok(())
+        }
+        // A cancel or a replacement landed first.
+        Ok(_) => Ok(()),
+        Err(IngestError::Internal(reason)) => Err(reason),
+        Err(IngestError::Ban {
+            refusal: BanRefusal::Unavailable,
+            ..
+        }) => Err("restriction state unavailable".into()),
+        Err(IngestError::Ban { .. }) => {
+            cancel(
+                state,
+                community,
+                CancelTarget::Pubkey(&due.author),
+                "banned",
+                now,
+            )
+            .await
+        }
+        Err(_) => match refusal(state, &tenant, &message, channel).await? {
+            Refusal::ChannelDeleted => {
+                let tag = channel_tag(state.relay_keypair.secret_key(), channel);
+                let target = CancelTarget::Channel(&tag);
+                cancel(state, community, target, "channel_deleted", now).await
+            }
+            Refusal::Failed(reason) => {
+                end_unsent(state, &tenant, &schedule, Some(reason), now).await
+            }
+        },
+    }
+}
+
+/// Cancel the schedules a cause that is already in force covers. Their
+/// statuses follow from [`publish_cancellations`].
+async fn cancel(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    target: CancelTarget<'_>,
+    reason: &str,
+    now: i64,
+) -> Result<(), Later> {
+    state
+        .db
+        .cancel_schedules(community, target, reason, now)
+        .await
+        .map(drop)
+        .map_err(later)
+}
+
+/// Why the checks of a live send refuse a scheduled message for good.
+enum Refusal {
+    /// Its channel is gone, which cancels every schedule for the channel.
+    ChannelDeleted,
+    /// The schedule fails with this reason code.
+    Failed(&'static str),
+}
+
+/// Find why ingest refused `message`, by asking its checks in the order
+/// NIP-SL lists their outcomes. A check that no longer refuses leaves the
+/// general reason.
+async fn refusal(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    message: &Event,
+    channel: Uuid,
+) -> Result<Refusal, Later> {
+    let community = tenant.community();
+    let author = message.pubkey.to_bytes();
+    let restriction = state
+        .restriction_state_cached(community, &author)
+        .await
+        .map_err(later)?;
+    if restriction
+        .muted_until
+        .is_some_and(|until| until > chrono::Utc::now())
+    {
+        return Ok(Refusal::Failed("restricted"));
+    }
+    let row = match state
+        .db
+        .get_channel_for_event_write(community, channel)
+        .await
+    {
+        Ok(row) => row,
+        Err(DbError::ChannelNotFound(_)) => return Ok(Refusal::ChannelDeleted),
+        Err(e) => return Err(later(e)),
+    };
+    if row.archived_at.is_some() {
+        return Ok(Refusal::Failed("archived"));
+    }
+    let write = ChannelWrite::for_kind(u32::from(message.kind.as_u16()));
+    match super::ingest::check_channel_membership(
+        community,
+        state,
+        channel,
+        &author,
+        Some(&row),
+        write,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(reason) if reason.starts_with("error:") => return Err(reason),
+        Err(_) => return Ok(Refusal::Failed("not_permitted")),
+    }
+    let media_base =
+        crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
+    let references = super::media_access::validate_media_references(tenant, state, message).await;
+    let imeta = super::ingest::validate_event_imeta(tenant, state, message, &media_base).await;
+    match (references, imeta) {
+        (Ok(()), Ok(())) => Ok(Refusal::Failed("rejected")),
+        (Err(IngestError::Internal(reason)), _) | (_, Err(IngestError::Internal(reason))) => {
+            Err(reason)
+        }
+        _ => Ok(Refusal::Failed("attachment")),
+    }
+}

@@ -109,6 +109,8 @@ pub(crate) struct ProvenCaller {
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
     pub(crate) token_owner: Option<nostr::PublicKey>,
+    /// NIP-FI assertion + durable-storage admission time for deferred actions.
+    pub(crate) deferred_nip_fi: Option<crate::handlers::ingest::DeferredNipFi>,
     slot: AccessSlot,
 }
 
@@ -122,12 +124,16 @@ impl ProvenCaller {
     ) -> Self {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
+        let deferred_nip_fi = admission.assertion().map(|a| {
+            crate::handlers::ingest::DeferredNipFi::from_assertion(a, admission.admission_time())
+        });
         let (event_id_bytes, signed_at) = admission.into_extra();
         Self {
             pubkey,
             event_id_bytes,
             signed_at,
             token_owner,
+            deferred_nip_fi,
             slot: slot.clone(),
         }
     }
@@ -1543,7 +1549,28 @@ async fn submit_event_authed(
                 message: String::new(),
             })
     } else {
-        crate::handlers::ingest::ingest_event(state, tenant, event, auth).await
+        let deferred = crate::handlers::ingest::DeferredActionAdmission {
+            nip_fi: caller.deferred_nip_fi.clone(),
+            nip_oa_auth_tag: auth_tag.map(str::to_owned),
+            admitted_owner: token_owner.map(|pk| pk.to_bytes()).or_else(|| {
+                auth_tag.and_then(|tag| {
+                    super::relay_members::extract_nip_oa_owner(
+                        &pubkey_bytes,
+                        Some(tag),
+                        signed_auth_created_at,
+                    )
+                    .map(|pk| pk.to_bytes())
+                })
+            }),
+        };
+        crate::handlers::ingest::ingest_event_with_deferred_admission(
+            state,
+            tenant,
+            event,
+            auth,
+            Some(deferred),
+        )
+        .await
     };
 
     // A ban caught after admission is still an admission refusal: a verified
@@ -3584,6 +3611,7 @@ pub(crate) mod postgres_tests {
                 event_id_bytes: fresh_nip98_event_id_bytes(),
                 signed_at: None,
                 token_owner: None,
+                deferred_nip_fi: None,
                 slot: AccessSlot::default(),
             };
             caller.read_artifact(&raw);
@@ -11670,6 +11698,7 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: Some(nostr::Timestamp::now().as_secs()),
                         token_owner: None,
+                        deferred_nip_fi: None,
                         slot: AccessSlot::default(),
                     },
                     None,
@@ -11849,6 +11878,7 @@ pub(crate) mod postgres_tests {
                     event_id_bytes: fresh_nip98_event_id_bytes(),
                     signed_at: Some(nostr::Timestamp::now().as_secs()),
                     token_owner: None,
+                    deferred_nip_fi: None,
                     slot: AccessSlot::default(),
                 },
                 None,

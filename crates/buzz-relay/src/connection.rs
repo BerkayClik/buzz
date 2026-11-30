@@ -613,7 +613,15 @@ async fn handle_active_connection(
     // across the full session lifecycle.
     let nip_fi_gate = pre_nip_fi_gate.unwrap_or_else(|| {
         if let Some(deadline) = session_deadline {
-            crate::nip_fi_gate::SessionAdmissionGate::new(deadline, cancel.clone())
+            let adm_time = (
+                connection_time.timestamp(),
+                connection_time.timestamp_subsec_nanos() as i32,
+            );
+            crate::nip_fi_gate::SessionAdmissionGate::new_with_admission_time(
+                deadline,
+                Some(adm_time),
+                cancel.clone(),
+            )
         } else {
             crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
         }

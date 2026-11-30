@@ -440,7 +440,6 @@ fn undeletable_by_request(kind: u32) -> bool {
             | buzz_core::kind::KIND_SCHEDULE_STATUS
     )
 }
-
 /// The kind 5 target `target_id`, including a soft-deleted one, when `actor`
 /// is its effective author or that author's owning human; `None` when the
 /// target is missing or `actor` has no authority over it.
@@ -2882,11 +2881,17 @@ async fn handle_delete_group(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
-    // Soft-delete the channel, capturing its members under the same lock so a
-    // concurrent join is either included or refused.
+    // Soft-delete the channel, capturing its members and cancelling its
+    // pending NIP-SL scheduled sends in the same atomic transaction.
+    let schedules =
+        super::scheduled_send::channel_tag(state.relay_keypair.secret_key(), channel_id);
     let deleted = state
         .db
-        .soft_delete_channel_capturing_members(tenant.community(), channel_id)
+        .soft_delete_channel_capturing_members_with_schedule_tag(
+            tenant.community(),
+            channel_id,
+            Some((&schedules, chrono::Utc::now().timestamp())),
+        )
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
 
@@ -4749,23 +4754,38 @@ pub async fn persist_dm_message(
     channel_id: Uuid,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
 ) -> anyhow::Result<(StoredEvent, bool, Vec<StoredEvent>)> {
-    let author = effective_message_author(event, &state.relay_keypair.public_key());
     let mut tx = state
         .db
         .begin_event_write_transaction(tenant.community())
         .await?;
+    let stored =
+        persist_dm_message_in_transaction(&mut tx, state, event, channel_id, thread_meta).await?;
+    tx.commit().await?;
+    Ok(stored)
+}
+
+/// The body of [`persist_dm_message`] on a caller-owned transaction, for a
+/// caller that commits related writes with the message. The caller owns
+/// commit or rollback.
+pub(crate) async fn persist_dm_message_in_transaction(
+    tx: &mut buzz_db::AdmittedTx,
+    state: &Arc<AppState>,
+    event: &Event,
+    channel_id: Uuid,
+    thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
+) -> anyhow::Result<(StoredEvent, bool, Vec<StoredEvent>)> {
+    let author = effective_message_author(event, &state.relay_keypair.public_key());
     // Agent-only coordination (`audience: agents`) does not resurface a DM.
     let agents_only = event.tags.iter().any(|tag| {
         let tag = tag.as_slice();
         tag.first().map(String::as_str) == Some("audience")
             && tag.get(1).map(String::as_str) == Some("agents")
     });
-    let hidden =
-        !agents_only && buzz_db::dm::lock_dm_for_unhide(&mut tx, channel_id, &author).await?;
+    let hidden = !agents_only && buzz_db::dm::lock_dm_for_unhide(tx, channel_id, &author).await?;
     #[cfg(test)]
     notice_barrier::reached(channel_id, event.id.as_bytes()).await;
     let (stored, inserted) = buzz_db::event::insert_event_with_thread_metadata_in_transaction(
-        &mut tx,
+        tx,
         event,
         Some(channel_id),
         thread_meta,
@@ -4773,11 +4793,10 @@ pub async fn persist_dm_message(
     .await?;
     let mut snapshots = Vec::new();
     if hidden && inserted {
-        for viewer in buzz_db::dm::unhide_dm_for_recipients(&mut tx, channel_id, &author).await? {
-            snapshots.push(write_dm_visibility_snapshot(&mut tx, state, &viewer).await?);
+        for viewer in buzz_db::dm::unhide_dm_for_recipients(tx, channel_id, &author).await? {
+            snapshots.push(write_dm_visibility_snapshot(tx, state, &viewer).await?);
         }
     }
-    tx.commit().await?;
     Ok((stored, inserted, snapshots))
 }
 

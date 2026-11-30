@@ -87,18 +87,44 @@ struct StagedPushEvent {
 impl AdmittedTx {
     /// Take the shared community admission lock on `tx` and wrap it.
     pub(crate) async fn admit(
-        mut tx: Transaction<'static, Postgres>,
+        tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
         community: CommunityId,
     ) -> Result<Self> {
-        store.guard_transaction(&mut tx, community).await?;
-        Ok(Self {
-            tx,
-            community,
-            ttl_refresh_channels: BTreeSet::new(),
-            push_enqueue: None,
-            push_events: Vec::new(),
-        })
+        match Self::try_admit(tx, store, community).await? {
+            Ok(admitted) => Ok(admitted),
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    /// Take the shared community admission lock on `tx` and wrap it, returning
+    /// `Ok(Err((tx, err)))` if `community` is fenced or deleted so a
+    /// multi-community transaction (such as NIP-FI disconnect cancellation)
+    /// can skip a fenced community and continue atomically.
+    pub(crate) async fn try_admit(
+        mut tx: Transaction<'static, Postgres>,
+        store: &DeletionStore,
+        community: CommunityId,
+    ) -> Result<std::result::Result<Self, (Transaction<'static, Postgres>, crate::DbError)>> {
+        match store.guard_transaction(&mut tx, community).await {
+            Ok(()) => Ok(Ok(Self {
+                tx,
+                community,
+                ttl_refresh_channels: BTreeSet::new(),
+                push_enqueue: None,
+                push_events: Vec::new(),
+            })),
+            Err(err @ crate::DbError::AccessDenied(_)) => Ok(Err((tx, err))),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Unwrap the underlying transaction after completing per-community work
+    /// that generated no channel-TTL or push follow-ups.
+    pub(crate) fn into_transaction(self) -> Transaction<'static, Postgres> {
+        debug_assert!(self.ttl_refresh_channels.is_empty());
+        debug_assert!(self.push_events.is_empty());
+        self.tx
     }
 
     /// Validate `lease` on `tx` under the community admission lock and wrap
