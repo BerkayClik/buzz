@@ -64,8 +64,8 @@ async fn schedule(db: &Db, community: CommunityId, author: &Keys, relay: Option<
         .unwrap());
 }
 
-/// The schedule rows and the instruction and status events left in `community`.
-async fn left(db: &Db, community: CommunityId) -> (i64, i64, i64) {
+/// The schedule rows, instruction and status events, and status mentions left in `community`.
+async fn left(db: &Db, community: CommunityId) -> (i64, i64, i64, i64) {
     let rows = sqlx::query_scalar("SELECT count(*) FROM scheduled_sends WHERE community_id=$1")
         .bind(community.as_uuid())
         .fetch_one(db.pool())
@@ -84,7 +84,12 @@ async fn left(db: &Db, community: CommunityId) -> (i64, i64, i64) {
                 .await
                 .unwrap();
     }
-    (rows, events[0], events[1])
+    let mentions = sqlx::query_scalar("SELECT count(*) FROM event_mentions WHERE community_id=$1")
+        .bind(community.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    (rows, events[0], events[1], mentions)
 }
 
 /// Deleting a user removes their schedules and those of their agents, with
@@ -116,7 +121,7 @@ async fn schedules_of_a_user_and_their_agents_are_removed_with_their_events() {
     ] {
         schedule(&db, c, author, ended.then_some(&relay)).await;
     }
-    assert_eq!(left(&db, c).await, (6, 6, 3));
+    assert_eq!(left(&db, c).await, (6, 6, 3, 3));
 
     let store = db.user_deletion_store();
     let opts = options(c, &alice);
@@ -124,9 +129,9 @@ async fn schedules_of_a_user_and_their_agents_are_removed_with_their_events() {
         .run_message_batches(&opts, ExecutionMode::ReadOnly, None, &mut Vec::new())
         .await
         .unwrap();
-    // Four rows, four instructions and two statuses, one item to a batch.
-    assert_eq!((preview.items, preview.batches), (10, 10));
-    assert_eq!(left(&db, c).await, (6, 6, 3));
+    // Four rows, four instructions, two statuses, and two status mentions, one item to a batch.
+    assert_eq!((preview.items, preview.batches), (12, 12));
+    assert_eq!(left(&db, c).await, (6, 6, 3, 3));
 
     let mut interrupted = 0;
     while store
@@ -140,8 +145,8 @@ async fn schedules_of_a_user_and_their_agents_are_removed_with_their_events() {
         .is_err()
     {
         interrupted += 1;
-        assert!(interrupted <= 10, "a repeated run must finish");
+        assert!(interrupted <= 12, "a repeated run must finish");
     }
-    assert_eq!(interrupted, 10);
-    assert_eq!(left(&db, c).await, (2, 2, 1));
+    assert_eq!(interrupted, 12);
+    assert_eq!(left(&db, c).await, (2, 2, 1, 1));
 }

@@ -335,7 +335,9 @@ async fn insert_schedule_event(tx: &mut AdmittedTx, event: &Event) -> Result<()>
         // Status events (`kind:30361`) carry `["p", "<author>"]` and are read
         // via `#p` (`INNER JOIN event_mentions`). Index mentions atomically
         // inside the same transaction so `#p` queries always see them.
-        crate::insert_mentions_in_transaction(tx, event, None).await?;
+        if u32::from(event.kind.as_u16()) == KIND_SCHEDULE_STATUS {
+            crate::insert_mentions_in_transaction(tx, event, None).await?;
+        }
         Ok(())
     } else {
         Err(DbError::InvalidData(
