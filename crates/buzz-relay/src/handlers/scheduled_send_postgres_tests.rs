@@ -63,10 +63,20 @@ pub(super) fn switch(state: &mut Arc<AppState>, switches: &Arc<Switches>) {
 }
 
 pub(super) async fn bench() -> Bench {
+    bench_with(|_, _| {}).await
+}
+
+pub(super) async fn bench_with(
+    configure: impl FnOnce(&mut AppState, &buzz_core::TenantContext),
+) -> Bench {
     let mut f = fixture().await;
     let switches = Arc::new(Switches::default());
     switches.set(ACCEPTING_FLAG, true);
     switch(&mut f.state, &switches);
+    configure(
+        Arc::get_mut(&mut f.state).expect("fresh fixture state is unique"),
+        &f.tenant,
+    );
     let author = Keys::generate();
     let channel = create_channel(&f.state, &f.tenant, &author, &[]).await;
     Bench {
@@ -486,8 +496,8 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
 }
 
 /// Instructions whose JSON content exceeds the generic 256 KiB event cap (but
-/// fits within NIP-SL's advertised 512 KiB `max_content_len`) are accepted,
-/// instructions above 512 KiB are rejected, and a NIP-FI deferred admission
+/// fits within NIP-SL's advertised 384 KiB `max_content_len`) are accepted,
+/// instructions above 384 KiB are rejected, and a NIP-FI deferred admission
 /// missing a storage-sampled `admission_time` fails closed instead of falling
 /// back to pod-local `Utc::now()`.
 #[tokio::test]
@@ -500,7 +510,7 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
     // Build a valid kind:9 inner message whose JSON encoding is > 256 KiB
     // (262,144 bytes) because JSON escapes quotes/backslashes, while its own
     // inner content stays under 256 KiB and the outer instruction stays under
-    // 512 KiB (524,288 bytes).
+    // 384 KiB (393,216 bytes).
     let inner_body = "\"".repeat(140_000);
     let inner_event = signed(&b.author, 9, due, &[&["h", &h]], &inner_body);
     let inner_json = serde_json::to_string(&inner_event).expect("json");
@@ -510,13 +520,13 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
     );
     assert!(
         inner_json.len() <= Limits::RECOMMENDED.max_content_len,
-        "outer content must fit within advertised 512 KiB"
+        "outer content must fit within advertised 384 KiB"
     );
     let big_addr = new_address();
     let big_instr = b.sealed(&big_addr, 1, due, b.now, &inner_json);
     assert_eq!(b.submit(&big_instr).await, Ok(String::new()));
 
-    // Above 512 KiB MUST be rejected.
+    // Above 384 KiB MUST be rejected.
     let over_cap = "x".repeat(Limits::RECOMMENDED.max_content_len + 1);
     let over_instr = b.sealed(&new_address(), 1, due, b.now, &over_cap);
     assert!(b.submit(&over_instr).await.is_err());
@@ -547,56 +557,367 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
         matches!(res, Err(IngestError::Internal(_))),
         "NIP-FI admission without storage clock sample must fail closed"
     );
+}
 
-    // Preserved storage `admission_time` from `SessionAdmissionGate::new_with_admission_time`
-    // fences a surviving session against an expired-`until` disconnect record (`T0 <= recorded_at`, `until < now`).
-    let t0 = b.f.state.db.storage_clock_now().await.expect("clock");
-    let gate = crate::nip_fi_gate::SessionAdmissionGate::new_with_admission_time(
-        chrono::Utc::now() + chrono::Duration::hours(1),
-        Some(t0),
-        tokio_util::sync::CancellationToken::new(),
+/// Real WebSocket and HTTP router regression test covering:
+/// 1. `router::nip11_or_ws_handler` -> `connection::handle_connection` ->
+///    `handlers::event` propagates Postgres `admission_time` (`T0`) into
+///    `SessionAdmissionGate`, accepts a `kind:30360` before disconnect, and
+///    rejects a subsequent `kind:30360` on the same surviving socket with
+///    `restricted: authorization denied` once a past-`until` disconnect
+///    (`T0 <= recorded_at`, `until < now`) is recorded.
+/// 2. An unused/expired NIP-OA `auth` tag on a WS NIP-42 AUTH whose owner is
+///    supplied by a NIP-FI agent token, or an unverified `x-auth-tag` header on
+///    HTTP `POST /events`, is not forwarded as a deferred NIP-OA credential and
+///    does not cause a false refusal.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn ws_live_connection_propagates_admission_time_fences_past_until_disconnect_and_ignores_unused_nip_oa_tag(
+) {
+    use crate::api::nip_fi::route_integration_tests::{
+        jwks_config, test_jwks, TEST_KID, TEST_PRIVATE_KEY_PEM,
+    };
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use futures_util::{SinkExt, StreamExt};
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    use tower::ServiceExt;
+
+    let issuer = format!("https://idp-ws-{}.example.test", Uuid::new_v4().simple());
+    let key_source = Arc::new(
+        buzz_auth::ProductionJwksSource::new(
+            vec![jwks_config(&issuer)],
+            buzz_auth::HttpJwksFetcher::new(),
+        )
+        .expect("key source"),
     );
-    let iss = assertion.identity().issuer();
+    key_source
+        .seed_snapshot_for_test(&issuer, test_jwks())
+        .await;
+
+    // Configure NIP-FI Enforce + deferred actions before channel creation so
+    // `AppState` is uniquely owned.
+    let issuer_for_cfg = issuer.clone();
+    let key_source_for_cfg = Arc::clone(&key_source);
+    let b = bench_with(move |state, tenant| {
+        let community_uri = format!("https://{}", tenant.host());
+        let mut cfg = (*state.config).clone();
+        cfg.require_relay_membership = false;
+        cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+        cfg.nip_fi.deferred_actions_enabled = true;
+        cfg.nip_fi.max_connection_lifetime_secs = 3600;
+        let contract = buzz_auth::JwksSourceContract::new(
+            format!("{issuer_for_cfg}/.well-known/jwks.json"),
+            300,
+            86400,
+        )
+        .expect("jwks contract");
+        let policy = buzz_auth::IssuerPolicy::new(
+            issuer_for_cfg.clone(),
+            vec![community_uri.clone()],
+            buzz_auth::TokenClass::DedicatedNipFi,
+            buzz_auth::FreshnessClass::OfflineJwt,
+            vec![Algorithm::ES256],
+            30,
+            3600,
+            None,
+            contract,
+        )
+        .expect("issuer policy");
+        cfg.nip_fi.registry.insert(policy);
+        cfg.nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test_many(
+            &[&community_uri],
+            &[&issuer_for_cfg],
+        );
+        let verifier = Arc::new(buzz_auth::FederatedAssertionVerifier::new(
+            cfg.nip_fi.registry.clone(),
+            key_source_for_cfg,
+        ));
+        state.config = Arc::new(cfg);
+        state.nip_fi_verifier = Some(verifier);
+    })
+    .await;
+    let host = b.f.tenant.host().to_owned();
+    let community_uri = format!("https://{host}");
+
+    let mint_login = |subject: &Keys, owner: Option<&Keys>| -> String {
+        let now = chrono::Utc::now().timestamp();
+        let mut claims = json!({
+            "iss": issuer,
+            "aud": community_uri,
+            "sub": format!("user-{}", subject.public_key().to_hex()),
+            "iat": now,
+            "exp": now + 600,
+            "nostr_pubkey": subject.public_key().to_hex(),
+        });
+        let mut header = Header::new(Algorithm::ES256);
+        if let Some(owner) = owner {
+            claims["nostr_owner_pubkey"] = json!(owner.public_key().to_hex());
+            header.typ = Some("nip-fi-agent+jwt".to_owned());
+        } else {
+            header.typ = Some("nip-fi+jwt".to_owned());
+        }
+        header.kid = Some(TEST_KID.to_owned());
+        let signing = EncodingKey::from_ec_pem(TEST_PRIVATE_KEY_PEM.as_bytes()).expect("ec key");
+        encode(&header, &claims, &signing).expect("encode jwt")
+    };
+
+    // Start a real TCP server running the production axum router (`nip11_or_ws_handler` -> `handle_connection`).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = crate::router::build_router(Arc::clone(&b.f.state));
+    let server_router = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            server_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let relay_ws_url = format!(
+        "{}://{host}",
+        if b.f.state.config.relay_url.starts_with("wss://") {
+            "wss"
+        } else {
+            "ws"
+        }
+    );
+
+    let connect_and_auth = |keys: &Keys, token: &str, extra_auth_tag: Option<Tag>| {
+        let host = host.clone();
+        let relay_ws_url = relay_ws_url.clone();
+        let token = token.to_owned();
+        let keys = keys.clone();
+        async move {
+            let mut req = format!("ws://{addr}/")
+                .into_client_request()
+                .expect("ws request");
+            req.headers_mut().insert("host", host.parse().unwrap());
+            req.headers_mut().insert(
+                "nostr-federated-identity",
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            let (mut socket, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .expect("ws upgrade");
+            let challenge = loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                    .await
+                    .expect("auth challenge timeout");
+                match frame {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Text(text))) => {
+                        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if parsed[0] == "AUTH" {
+                            break parsed[1].as_str().unwrap().to_owned();
+                        }
+                    }
+                    other => panic!("expected AUTH challenge, got {other:?}"),
+                }
+            };
+            let mut tags = vec![
+                Tag::parse(["relay", &relay_ws_url]).unwrap(),
+                Tag::parse(["challenge", &challenge]).unwrap(),
+            ];
+            if let Some(tag) = extra_auth_tag {
+                tags.push(tag);
+            }
+            let auth_event = EventBuilder::new(Kind::Authentication, "")
+                .tags(tags)
+                .sign_with_keys(&keys)
+                .expect("sign nip42");
+            let auth_id = auth_event.id.to_hex();
+            socket
+                .send(Message::Text(
+                    json!(["AUTH", auth_event]).to_string().into(),
+                ))
+                .await
+                .expect("send AUTH");
+            loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                    .await
+                    .expect("auth OK timeout");
+                match frame {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Text(text))) => {
+                        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if parsed[0] == "OK" && parsed[1] == auth_id {
+                            assert_eq!(parsed[2], true, "NIP-42 AUTH must succeed: {parsed}");
+                            break;
+                        }
+                    }
+                    other => panic!("expected AUTH OK, got {other:?}"),
+                }
+            }
+            socket
+        }
+    };
+
+    async fn send_event_and_read_ok(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        event: &Event,
+    ) -> (bool, String) {
+        let payload = json!(["EVENT", event]).to_string();
+        let event_id = event.id.to_hex();
+        socket
+            .send(Message::Text(payload.into()))
+            .await
+            .expect("send EVENT");
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                .await
+                .expect("event OK timeout");
+            match frame {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Text(text))) => {
+                    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if parsed[0] == "OK" && parsed[1] == event_id {
+                        return (
+                            parsed[2].as_bool().expect("ok bool"),
+                            parsed[3].as_str().unwrap_or_default().to_owned(),
+                        );
+                    }
+                }
+                other => panic!("expected OK frame for {event_id}, got {other:?}"),
+            }
+        }
+    }
+
+    // 1. Live WS session through `nip11_or_ws_handler` -> `handle_connection`:
+    //    accepts a `kind:30360` before disconnect (proving `admission_time` is `Some(T0)`),
+    //    then gets `restricted: authorization denied` after a past-`until` disconnect.
+    let due = chrono::Utc::now().timestamp() + 3600;
+    let now = chrono::Utc::now().timestamp();
+    let token = mint_login(&b.author, None);
+    let mut socket = connect_and_auth(&b.author, &token, None).await;
+
+    let first_ev = b.active(&new_address(), 1, due, now);
+    let (ok1, msg1) = send_event_and_read_ok(&mut socket, &first_ev).await;
+    assert!(
+        ok1,
+        "live WS session with propagated T0 must accept: {msg1}"
+    );
+
+    let (db_now_secs, _) = b.f.state.db.storage_clock_now().await.expect("db clock");
     assert_eq!(
         b.f.state
             .db
             .record_nip_fi_disconnect_and_cancel(
-                iss,
+                &issuer,
                 &b.author.public_key().to_bytes(),
                 None,
-                t0.0 - 10, // `until` already in the past
+                db_now_secs - 10, // `until` already in the past; `recorded_at >= T0`
                 0,
                 3600,
                 100,
             )
             .await
             .expect("record past-until disconnect"),
-        buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded { cancelled: 0 }
+        buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded { cancelled: 1 }
     );
-    let fenced_deferred = crate::handlers::ingest::DeferredActionAdmission {
-        nip_fi: Some(crate::handlers::ingest::DeferredNipFi::from_assertion(
-            &assertion,
-            gate.admission_time(),
-        )),
-        nip_oa_auth_tag: None,
-        admitted_owner: None,
-    };
-    let fenced_auth = IngestAuth::Http {
-        pubkey: b.author.public_key(),
-        scopes: buzz_auth::Scope::all_known(),
-        auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
-    };
-    let fenced_res = crate::handlers::ingest::ingest_event_with_deferred_admission(
-        &b.f.state,
-        &b.f.tenant,
-        b.active(&new_address(), 1, due, b.now),
-        fenced_auth,
-        Some(fenced_deferred),
+
+    let second_ev = b.active(&new_address(), 1, due, now);
+    let (ok2, msg2) = send_event_and_read_ok(&mut socket, &second_ev).await;
+    assert!(!ok2, "fenced surviving WS session must be rejected");
+    assert_eq!(msg2, "restricted: authorization denied");
+    let _ = socket.close(None).await;
+
+    // 2. Live WS NIP-FI agent token supersedes an expired/narrow NIP-OA `auth` tag on AUTH:
+    //    the unused NIP-OA tag MUST NOT be stored on the gate or refuse a later-`due` schedule.
+    let owner = Keys::generate();
+    let agent = Keys::generate();
+    let agent_channel = create_channel(&b.f.state, &b.f.tenant, &agent, &[]).await;
+    let narrow_tag_json = buzz_sdk::nip_oa::compute_auth_tag(
+        &owner,
+        &agent.public_key(),
+        &format!("created_at<{}", now + 60),
     )
-    .await;
-    match fenced_res {
-        Err(IngestError::Rejected(msg)) => assert_eq!(msg, "restricted: authorization denied"),
-        Err(other) => panic!("expected authorization denied, got {other:?}"),
-        Ok(_) => panic!("fenced session must not be accepted after past-until disconnect"),
-    }
+    .expect("compute narrow auth tag");
+    let narrow_tag = buzz_sdk::nip_oa::parse_auth_tag(&narrow_tag_json).expect("parse tag");
+    let agent_token = mint_login(&agent, Some(&owner));
+    let mut agent_socket = connect_and_auth(&agent, &agent_token, Some(narrow_tag)).await;
+
+    let agent_msg = signed(
+        &agent,
+        9,
+        due,
+        &[&["h", &agent_channel.to_string()]],
+        "scheduled via token owner",
+    );
+    let agent_instr = signed(
+        &agent,
+        KIND_SCHEDULE_INSTRUCTION,
+        now,
+        &[
+            &["d", &new_address()],
+            &["not_before", &due.to_string()],
+            &["generation", "1"],
+        ],
+        &serde_json::to_string(&agent_msg).expect("json"),
+    );
+    let (agent_ok, agent_msg_text) = send_event_and_read_ok(&mut agent_socket, &agent_instr).await;
+    assert!(
+        agent_ok,
+        "NIP-FI token owner must supersede narrow/unused NIP-OA tag on WS AUTH: {agent_msg_text}"
+    );
+    let _ = agent_socket.close(None).await;
+
+    // 3. HTTP `POST /events` ignores an unverified/malformed `x-auth-tag` header
+    //    when no NIP-OA owner was verified (direct member / open relay).
+    let http_author = Keys::generate();
+    let http_channel = create_channel(&b.f.state, &b.f.tenant, &http_author, &[]).await;
+    let http_msg = signed(
+        &http_author,
+        9,
+        due,
+        &[&["h", &http_channel.to_string()]],
+        "scheduled over http with bogus x-auth-tag",
+    );
+    let http_instr = signed(
+        &http_author,
+        KIND_SCHEDULE_INSTRUCTION,
+        now,
+        &[
+            &["d", &new_address()],
+            &["not_before", &due.to_string()],
+            &["generation", "1"],
+        ],
+        &serde_json::to_string(&http_msg).expect("json"),
+    );
+    let body_bytes = serde_json::to_vec(&http_instr).expect("body");
+    let http_url = format!("https://{host}/events");
+    let nip98 = crate::nip98::nip98_header(&http_author, &http_url, &body_bytes).expect("nip98");
+    let http_token = mint_login(&http_author, None);
+    let http_req = Request::builder()
+        .method("POST")
+        .uri("/events")
+        .header("host", &host)
+        .header("content-type", "application/json")
+        .header("authorization", nip98)
+        .header("nostr-federated-identity", format!("Bearer {http_token}"))
+        .header("x-auth-tag", r#"["auth","not-a-valid-owner","","bad-sig"]"#)
+        .body(Body::from(body_bytes))
+        .expect("http req");
+    let http_resp = router.oneshot(http_req).await.expect("oneshot");
+    assert_eq!(
+        http_resp.status(),
+        StatusCode::OK,
+        "unverified x-auth-tag must not cause a false refusal on POST /events"
+    );
+    let resp_bytes = axum::body::to_bytes(http_resp.into_body(), 4096)
+        .await
+        .expect("resp bytes");
+    let resp_json: serde_json::Value = serde_json::from_slice(&resp_bytes).expect("resp json");
+    assert_eq!(
+        resp_json["accepted"], true,
+        "POST /events response must accept: {resp_json}"
+    );
+
+    server.abort();
 }

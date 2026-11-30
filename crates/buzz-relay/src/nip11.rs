@@ -822,7 +822,7 @@ mod tests {
                         "release_window": 900,
                         "text_retention": 604_800,
                         "status_retention": 2_592_000,
-                        "max_content_len": 524_288,
+                        "max_content_len": 393_216,
                     },
                 })
             );

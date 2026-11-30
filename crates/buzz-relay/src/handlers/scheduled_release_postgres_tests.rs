@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::group_state_postgres_tests::{create_channel, http_auth};
 use super::scheduled_release::{publish_cancellations, release, release_due, RELEASING_FLAG};
 use super::scheduled_send::Limits;
-use super::scheduled_send_postgres_tests::{bench, new_address, signed, switch, Bench};
+use super::scheduled_send_postgres_tests::{bench, bench_with, new_address, signed, switch, Bench};
 use super::system_channel_postgres_tests::{publish, req, sorted, LiveReq};
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -536,16 +536,18 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() {
-    let mut b = bench().await;
+    // Cases 1 & 2: require_relay_membership = true (configured before channel
+    // creation so AppState is uniquely owned).
+    let b = bench_with(|state, _| {
+        let mut config = (*state.config).clone();
+        config.require_relay_membership = true;
+        state.config = Arc::new(config);
+    })
+    .await;
     b.switches.set(RELEASING_FLAG, true);
     let community = b.f.tenant.community();
 
     // Case 1: direct member removed from `relay_members` before release.
-    {
-        let mut config = (*b.f.state.config).clone();
-        config.require_relay_membership = true;
-        Arc::get_mut(&mut b.f.state).expect("unique").config = Arc::new(config);
-    }
     let author_hex = b.author.public_key().to_hex();
     let relay_keys = b.f.state.relay_keypair.clone();
     let _ =
@@ -611,28 +613,298 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     assert!(stored(&b, &[&msg2]).await.is_empty());
 
     // Case 3: author removed from `pubkey_allowlist` before release.
-    {
-        let mut config = (*b.f.state.config).clone();
+    let b3 = bench_with(|state, _| {
+        let mut config = (*state.config).clone();
         config.require_relay_membership = false;
         config.pubkey_allowlist_enabled = true;
-        Arc::get_mut(&mut b.f.state).expect("unique").config = Arc::new(config);
-    }
-    b.f.state
+        state.config = Arc::new(config);
+    })
+    .await;
+    b3.switches.set(RELEASING_FLAG, true);
+    let community3 = b3.f.tenant.community();
+    let author3 = b3.author.public_key().to_bytes();
+    b3.f.state
         .db
-        .add_to_allowlist(community, &agent, &agent, None)
+        .add_to_allowlist(community3, &author3, &author3, None)
         .await
         .expect("allowlist author");
-    let msg3 = note(&b, b.channel, due + 120, "removed from allowlist", &[]);
-    let addr3 = schedule(&b, &msg3).await;
-    b.f.state
+    let due3 = b3.now + 3600;
+    let msg3 = note(&b3, b3.channel, due3, "removed from allowlist", &[]);
+    let addr3 = schedule(&b3, &msg3).await;
+    b3.f.state
         .db
-        .remove_from_allowlist(community, &agent)
+        .remove_from_allowlist(community3, &author3)
         .await
         .expect("remove allowlist author");
-    pass(&b.f.state, due + 120).await;
+    pass(&b3.f.state, due3).await;
     assert_eq!(
-        outcome(&b, &addr3).await,
+        outcome(&b3, &addr3).await,
         Some("failed:not_permitted".to_string())
     );
-    assert!(stored(&b, &[&msg3]).await.is_empty());
+    assert!(stored(&b3, &[&msg3]).await.is_empty());
+}
+
+/// Media publication markers (`media_publications`) MUST remain untouched on
+/// schedule acceptance, cancellation, release refusal, and a lost release race
+/// in both `Enforce` and `Shadow` modes — and be recorded only when a release
+/// commits its message. Also verifies outer `kind:30360` instructions do not
+/// run media accessibility checks ahead of NIP-SL checks 2–10.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn scheduled_media_publications_stay_immutable_until_committed_release() {
+    use crate::api::media_access::MediaReadMode;
+    use axum::body::{to_bytes, Body, Bytes};
+    use axum::extract::{Path, State};
+    use axum::http::{Method, Request, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::any;
+    use axum::Router;
+    use std::collections::HashMap;
+    use tokio::sync::Mutex;
+
+    // Minimal in-process S3 object store for sidecar reads/writes.
+    let objects: Arc<Mutex<HashMap<String, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
+    let s3_app = Router::new()
+        .route(
+            "/{*key}",
+            any(
+                |State(store): State<Arc<Mutex<HashMap<String, Bytes>>>>,
+                 Path(key): Path<String>,
+                 req: Request<Body>| async move {
+                    if req.method() == Method::PUT {
+                        let body = to_bytes(req.into_body(), 1_000_000).await.unwrap();
+                        store.lock().await.insert(key, body);
+                        return StatusCode::OK.into_response();
+                    }
+                    match store.lock().await.get(&key).cloned() {
+                        Some(data) => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(axum::http::header::CONTENT_LENGTH, data.len())
+                            .body(if req.method() == Method::HEAD {
+                                Body::empty()
+                            } else {
+                                Body::from(data)
+                            })
+                            .unwrap(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(Arc::clone(&objects));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock s3");
+    let s3_addr = listener.local_addr().expect("s3 addr");
+    let s3_endpoint = format!("http://{s3_addr}");
+    let s3_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, s3_app).await;
+    });
+
+    for mode in [MediaReadMode::Enforce, MediaReadMode::Shadow] {
+        let s3_ep = s3_endpoint.clone();
+        let b = bench_with(move |state, _| {
+            let mut cfg = (*state.config).clone();
+            cfg.media_read_mode = mode;
+            cfg.media.s3_endpoint = s3_ep;
+            cfg.media.s3_access_key = "fixture".into();
+            cfg.media.s3_secret_key = "fixture".into();
+            let storage = buzz_media::MediaStorage::new(&cfg.media).expect("media storage");
+            state.config = Arc::new(cfg);
+            state.media_storage = Arc::new(storage);
+        })
+        .await;
+        b.switches.set(RELEASING_FLAG, true);
+        let community = b.f.tenant.community();
+        let media_base = crate::api::media::media_base_url_for_tenant(
+            &b.f.state.config.relay_url,
+            b.f.tenant.host(),
+        );
+        let due = b.now + 3600;
+
+        let media_note = |channel: Uuid, at: i64, hash: &str, url: &str| {
+            let url_field = format!("url {url}");
+            let x_field = format!("x {hash}");
+            let imeta = [
+                "imeta",
+                url_field.as_str(),
+                x_field.as_str(),
+                "m image/png",
+                "size 16",
+            ];
+            note(&b, channel, at, "attachment", &[&imeta])
+        };
+
+        let is_published = |hash: &str| {
+            let pool = b.f.state.db.pool().clone();
+            let hash = hash.to_owned();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM media_publications WHERE community_id = $1 AND sha256 = $2)",
+                )
+                .bind(community.as_uuid())
+                .bind(hash)
+                .fetch_one(&pool)
+                .await
+                .expect("query media_publications")
+            }
+        };
+
+        let seed_media = |label: u8| {
+            let state = Arc::clone(&b.f.state);
+            let tenant = b.f.tenant.clone();
+            let author_bytes = b.author.public_key().to_bytes();
+            let media_base = media_base.clone();
+            let hash = format!(
+                "{:02x}{}",
+                label,
+                &Uuid::new_v4().simple().to_string().repeat(2)[..62]
+            );
+            async move {
+                state
+                    .media_storage
+                    .put(&format!("{hash}.png"), &[0u8; 16], "image/png")
+                    .await
+                    .expect("put blob");
+                state
+                    .media_storage
+                    .put_sidecar(
+                        &tenant,
+                        &hash,
+                        &buzz_media::BlobMeta {
+                            dim: String::new(),
+                            blurhash: String::new(),
+                            thumb_url: String::new(),
+                            ext: "png".into(),
+                            mime_type: "image/png".into(),
+                            size: 16,
+                            uploaded_at: b.now,
+                            duration_secs: None,
+                        },
+                    )
+                    .await
+                    .expect("put sidecar");
+                state
+                    .db
+                    .record_media_upload(community, &hash, &author_bytes)
+                    .await
+                    .expect("record uploader");
+                let url = format!("{media_base}/{hash}.png");
+                (hash, url)
+            }
+        };
+
+        // 1. Outer `kind:30360` MUST NOT fail with media error ahead of NIP-SL check 8 (disabled).
+        if mode == MediaReadMode::Enforce {
+            b.switches.set(super::scheduled_send::ACCEPTING_FLAG, false);
+            let inaccessible_hash = "e".repeat(64);
+            let inaccessible_url = format!("{media_base}/{inaccessible_hash}.png");
+            let blocked_msg = media_note(b.channel, due, &inaccessible_hash, &inaccessible_url);
+            let blocked_instr = instruction(&b, &new_address(), 1, &blocked_msg);
+            assert_eq!(
+                b.submit(&blocked_instr).await,
+                Err("restricted: send later disabled".to_string()),
+                "outer kind:30360 must report NIP-SL refusal, not premature media denial"
+            );
+            assert!(!is_published(&inaccessible_hash).await);
+            b.switches.set(super::scheduled_send::ACCEPTING_FLAG, true);
+        }
+
+        // 2. Acceptance + author cancel: never records `media_publications`.
+        let (hash_cancel, url_cancel) = seed_media(0x11).await;
+        let cancel_msg = media_note(b.channel, due, &hash_cancel, &url_cancel);
+        let cancel_addr = schedule(&b, &cancel_msg).await;
+        assert!(
+            !is_published(&hash_cancel).await,
+            "acceptance must not record media_publications ({mode:?})"
+        );
+        assert_eq!(
+            b.submit(&b.cancel(&cancel_addr, 2, b.now + 2)).await,
+            Ok(String::new())
+        );
+        assert!(
+            !is_published(&hash_cancel).await,
+            "cancelled schedule must not record media_publications ({mode:?})"
+        );
+
+        // 3. Refused release (archived channel triggers `refusal()`): never records `media_publications`.
+        let (hash_refusal, url_refusal) = seed_media(0x22).await;
+        let archived_ch = create_channel(&b.f.state, &b.f.tenant, &b.author, &[]).await;
+        let refusal_msg = media_note(archived_ch, due, &hash_refusal, &url_refusal);
+        let refusal_addr = schedule(&b, &refusal_msg).await;
+        b.f.state
+            .db
+            .archive_channel(community, archived_ch)
+            .await
+            .expect("archive");
+        pass(&b.f.state, due).await;
+        assert_eq!(
+            outcome(&b, &refusal_addr).await,
+            Some("failed:archived".to_string())
+        );
+        assert!(
+            !is_published(&hash_refusal).await,
+            "refused release must not record media_publications ({mode:?})"
+        );
+
+        // 4. Lost release race (`store()` sees schedule is no longer pending): never records `media_publications`.
+        let (hash_race, url_race) = seed_media(0x33).await;
+        let race_msg = media_note(b.channel, due, &hash_race, &url_race);
+        let race_addr = schedule(&b, &race_msg).await;
+        // Cancel the schedule before `release_scheduled_message` reaches `store()`.
+        assert_eq!(
+            b.submit(&b.cancel(&race_addr, 2, b.now + 3)).await,
+            Ok(String::new())
+        );
+        let race_status = super::scheduled_send::status_event(
+            &b.f.state.relay_keypair,
+            &b.author.public_key(),
+            &race_addr,
+            1,
+            super::scheduled_send::Outcome::Sent(&race_msg.id),
+            due as u64,
+            Limits::RECOMMENDED.status_retention,
+        )
+        .expect("race status");
+        let author_bytes = b.author.public_key().to_bytes();
+        let race_release = super::scheduled_release::Release {
+            schedule: PendingSchedule {
+                author: &author_bytes,
+                schedule_id: &race_addr,
+                generation: 1,
+            },
+            status: &race_status,
+            now: due,
+        };
+        let race_res = super::ingest::release_scheduled_message(
+            &b.f.state,
+            &b.f.tenant,
+            race_msg.clone(),
+            &race_release,
+        )
+        .await
+        .expect("lost race returns Ok(accepted=false)");
+        assert!(!race_res.accepted, "lost race must not accept");
+        assert!(
+            !is_published(&hash_race).await,
+            "lost release race must not record media_publications ({mode:?})"
+        );
+
+        // 5. Committed release DOES record `media_publications`.
+        let (hash_sent, url_sent) = seed_media(0x44).await;
+        let sent_msg = media_note(b.channel, due, &hash_sent, &url_sent);
+        let sent_addr = schedule(&b, &sent_msg).await;
+        assert!(
+            !is_published(&hash_sent).await,
+            "pending schedule must not record media_publications before release ({mode:?})"
+        );
+        pass(&b.f.state, due).await;
+        assert_eq!(outcome(&b, &sent_addr).await, sent(&sent_msg));
+        assert!(
+            is_published(&hash_sent).await,
+            "committed release must record media_publications ({mode:?})"
+        );
+    }
+
+    s3_server.abort();
 }

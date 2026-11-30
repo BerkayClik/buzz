@@ -188,10 +188,12 @@ impl Fixture {
     /// How many schedules a releasing process reads as due at `now`.
     async fn due(&self, now: i64) -> usize {
         self.db
-            .due_schedules(now, None, 10)
+            .due_schedules(now, None, 1000)
             .await
             .expect("due schedules")
-            .len()
+            .into_iter()
+            .filter(|row| row.community_id == self.community)
+            .count()
     }
 }
 
@@ -677,8 +679,10 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     let owner = Keys::generate();
     let agent = Keys::generate();
     let other_user = Keys::generate();
-    let iss_a = "https://issuer-a.example";
-    let iss_b = "https://issuer-b.example";
+    let iss_a_owned = format!("https://issuer-a-{}.example", Uuid::new_v4().simple());
+    let iss_b_owned = format!("https://issuer-b-{}.example", Uuid::new_v4().simple());
+    let iss_a = iss_a_owned.as_str();
+    let iss_b = iss_b_owned.as_str();
     let cutoff: i64 = 1_800_000_000;
     let (now_secs, now_nanos) = f.db.storage_clock_now().await.expect("storage clock");
 
@@ -1036,7 +1040,10 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         .await
         .expect("fence community");
 
-    // Seed 1 unpublished cancellation in the active community (newer not_before).
+    // Seed 1 unpublished cancellation in the active community (newer than
+    // f.community's 105 rows so an unfiltered LIMIT 100 page would starve it,
+    // yet older than `T` so unrelated rows on a shared database cannot push it
+    // off the page).
     let active_sched = schedule_id();
     let active_ev = instruction_event(&author, &active_sched, 1);
     let active_ins = ScheduleInstruction {
@@ -1044,7 +1051,7 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         schedule_id: &active_sched,
         generation: 1,
         active: Some(ActiveSchedule {
-            not_before: T + 500,
+            not_before: T - 5_000,
             channel_tag: [8; 32],
             owner: None,
         }),
@@ -1052,7 +1059,7 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         max_pending: 100,
     };
     assert_eq!(
-        f.db.store_schedule_instruction(active, &active_ins, T)
+        f.db.store_schedule_instruction(active, &active_ins, T - 6_000)
             .await
             .unwrap(),
         InstructionOutcome::Stored
@@ -1069,25 +1076,76 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         1
     );
 
+    // Seed a published cancellation in `active` as a positive retention control.
+    let published_sched = schedule_id();
+    let published_ev = instruction_event(&author, &published_sched, 1);
+    let published_ins = ScheduleInstruction {
+        event: &published_ev,
+        schedule_id: &published_sched,
+        generation: 1,
+        active: Some(ActiveSchedule {
+            not_before: T - 4_000,
+            channel_tag: [9; 32],
+            owner: None,
+        }),
+        nip_fi: None,
+        max_pending: 100,
+    };
+    assert_eq!(
+        f.db.store_schedule_instruction(active, &published_ins, T - 6_000)
+            .await
+            .unwrap(),
+        InstructionOutcome::Stored
+    );
+    assert_eq!(
+        f.db.cancel_schedules(
+            active,
+            CancelTarget::Channel(&[9; 32]),
+            "channel_deleted",
+            T
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let published_status = status_event(&Keys::generate(), &author, &published_sched);
+    assert!(f
+        .db
+        .store_cancellation_status(active, &author_bytes, &published_sched, &published_status)
+        .await
+        .expect("store cancellation status"));
+
     // `schedules_awaiting_status(100)` MUST skip the fenced community and
     // return the active community's unpublished cancellation immediately.
     let awaiting = f.db.schedules_awaiting_status(100).await.expect("awaiting");
-    assert_eq!(awaiting.len(), 1);
-    assert_eq!(awaiting[0].community_id, active);
-    assert_eq!(awaiting[0].schedule_id, active_sched);
+    assert!(
+        awaiting.iter().all(|row| row.community_id != f.community),
+        "fenced community must not appear in schedules_awaiting_status"
+    );
+    assert!(
+        awaiting
+            .iter()
+            .any(|row| row.community_id == active && row.schedule_id == active_sched),
+        "active community unpublished cancellation must not be starved by >PAGE fenced rows"
+    );
 
-    // Retention past `status_retention` MUST NOT delete a `cancelled` row
-    // whose `status_id IS NULL`.
-    let expired =
-        f.db.expire_schedules(T + 10_000_000, T + 10_000_000)
-            .await
-            .expect("expire");
-    assert_eq!(expired, 0);
+    // Retention past `status_retention` MUST delete the published cancellation
+    // while keeping the `cancelled` row whose `status_id IS NULL`.
+    f.db.expire_schedules(T + 10_000_000, T + 10_000_000)
+        .await
+        .expect("expire");
     assert!(
         f.db.schedule_head(active, &author_bytes, &active_sched)
             .await
             .expect("head")
             .is_some(),
         "unpublished cancellation must survive retention until its status is stored"
+    );
+    assert!(
+        f.db.schedule_head(active, &author_bytes, &published_sched)
+            .await
+            .expect("published head")
+            .is_none(),
+        "published cancellation past status_retention must be expired"
     );
 }

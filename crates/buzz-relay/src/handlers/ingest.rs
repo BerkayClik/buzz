@@ -2961,12 +2961,17 @@ async fn ingest_event_in_mode(
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
     enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
 
-    // Check-only scheduled validation and outer schedule instructions must not
-    // record media publications (a refused or cancelled send would otherwise
-    // consume uploader preview access before any message is actually persisted).
-    if matches!(mode, IngestMode::ScheduledCheck)
-        || kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
-    {
+    // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
+    // (`IngestMode::ScheduledCheck`) so NIP-SL checks 2–10 and NIP-FI fencing
+    // run in spec order without premature attachment diagnostics. Scheduled
+    // checks and releases validate read-only here; releases record
+    // `media_publications` only when `scheduled_release::store` commits.
+    if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
+        // Validated on the opened inner message inside `scheduled_send::accept`.
+    } else if matches!(
+        mode,
+        IngestMode::ScheduledCheck | IngestMode::ScheduledRelease(_)
+    ) {
         super::media_access::check_media_references_readonly(tenant, state, &event).await?;
     } else {
         super::media_access::validate_media_references(tenant, state, &event).await?;

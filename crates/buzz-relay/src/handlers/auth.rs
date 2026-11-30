@@ -881,8 +881,14 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     return;
                 }
                 auth_ctx.agent_owner_pubkey = Some(owner);
-                if let Some(ref tag_json) = auth_tag_json {
-                    conn.nip_fi_gate.set_nip_oa_auth_tag(tag_json.clone());
+                // Populate the deferred NIP-OA credential only when NIP-OA
+                // actually proved this owner (never when a NIP-FI token
+                // supplied `token_owner` and superseded any unused/expired
+                // `auth` tag on the AUTH event).
+                if token_owner.is_none() {
+                    if let Some(ref tag_json) = auth_tag_json {
+                        conn.nip_fi_gate.set_nip_oa_auth_tag(tag_json.clone());
+                    }
                 }
             }
 

@@ -45,7 +45,11 @@ impl Limits {
         release_window: 15 * 60,
         text_retention: 7 * 24 * 60 * 60,
         status_retention: 30 * 24 * 60 * 60,
-        max_content_len: 524_288,
+        // 384 KiB: fits any 256 KiB live message (`MAX_EVENT_CONTENT_BYTES`)
+        // plus tags and JSON structure while leaving 128 KiB of headroom below
+        // `DEFAULT_MAX_FRAME_BYTES` (512 KiB) for the outer `["EVENT", ...]`
+        // envelope and JSON string escaping over WebSocket.
+        max_content_len: 384 * 1024,
     };
 }
 
@@ -66,6 +70,8 @@ const _: () =
     assert!(buzz_db::DEFAULT_MAX_PAGE_LIMIT >= 2 * Limits::RECOMMENDED.max_pending as i64);
 const _: () = assert!(Limits::RECOMMENDED.status_retention > Limits::RECOMMENDED.text_retention);
 const _: () = assert!(Limits::RECOMMENDED.release_window > PAST_TOLERANCE_SECS);
+const _: () = assert!(Limits::RECOMMENDED.max_content_len > 256 * 1024);
+const _: () = assert!(Limits::RECOMMENDED.max_content_len < crate::config::DEFAULT_MAX_FRAME_BYTES);
 
 /// The NIP-11 `supported_extensions` entry that goes with the descriptor.
 pub(crate) const EXTENSION: &str = "buzz-send-later";

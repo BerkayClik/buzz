@@ -55,6 +55,26 @@ pub struct MessageEditState {
     pub edit: Option<nostr::Event>,
 }
 
+/// Record sticky media publication markers inside an open community write
+/// transaction so callers such as scheduled-message release commit publication
+/// markers atomically with the stored message.
+pub async fn record_media_publications_in_transaction(
+    tx: &mut crate::AdmittedTx,
+    hashes: &[String],
+) -> Result<()> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO media_publications (community_id,sha256) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(hashes)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
 impl Db {
     /// Read effective edit metadata using the normalized-target
     /// index. Channel membership, source liveness and edit selection share a
@@ -143,8 +163,7 @@ impl Db {
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
-        sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING")
-            .bind(community.as_uuid()).bind(hashes).execute(tx.conn()).await?;
+        record_media_publications_in_transaction(&mut tx, &hashes).await?;
         tx.commit().await?;
         Ok(())
     }

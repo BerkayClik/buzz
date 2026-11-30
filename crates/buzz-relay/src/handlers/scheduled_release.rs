@@ -124,7 +124,10 @@ pub(crate) async fn store(
     if !sent {
         return Ok(None);
     }
+    super::media_access::record_media_publications_in_transaction(tenant, state, &mut tx, message)
+        .await?;
     tx.commit().await.map_err(internal)?;
+    super::media_access::record_media_publications_shadow(tenant, state, message).await;
     Ok(Some((stored, inserted, snapshots)))
 }
 
@@ -535,7 +538,8 @@ async fn refusal(
     }
     let media_base =
         crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
-    let references = super::media_access::validate_media_references(tenant, state, message).await;
+    let references =
+        super::media_access::check_media_references_readonly(tenant, state, message).await;
     let imeta = super::ingest::validate_event_imeta(tenant, state, message, &media_base).await;
     match (references, imeta) {
         (Ok(()), Ok(())) => Ok(Refusal::Failed("rejected")),

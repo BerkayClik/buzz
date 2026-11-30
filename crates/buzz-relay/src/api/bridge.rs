@@ -1549,22 +1549,26 @@ async fn submit_event_authed(
                 message: String::new(),
             })
     } else {
+        // Populate the deferred NIP-OA credential only when NIP-OA actually
+        // verified the admitted owner and no NIP-FI token owner superseded it.
+        let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
+            (Some(owner.to_bytes()), None)
+        } else if let Some(tag) = auth_tag {
+            match super::relay_members::extract_nip_oa_owner(
+                &pubkey_bytes,
+                Some(tag),
+                signed_auth_created_at,
+            ) {
+                Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         let deferred = crate::handlers::ingest::DeferredActionAdmission {
             nip_fi: caller.deferred_nip_fi.clone(),
-            nip_oa_auth_tag: token_owner
-                .is_none()
-                .then(|| auth_tag.map(str::to_owned))
-                .flatten(),
-            admitted_owner: token_owner.map(|pk| pk.to_bytes()).or_else(|| {
-                auth_tag.and_then(|tag| {
-                    super::relay_members::extract_nip_oa_owner(
-                        &pubkey_bytes,
-                        Some(tag),
-                        signed_auth_created_at,
-                    )
-                    .map(|pk| pk.to_bytes())
-                })
-            }),
+            nip_oa_auth_tag,
+            admitted_owner,
         };
         crate::handlers::ingest::ingest_event_with_deferred_admission(
             state,
