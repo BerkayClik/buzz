@@ -147,20 +147,16 @@ pub async fn disconnect(
                     buzz_auth::DenyScope::WholeKey => None,
                     buzz_auth::DenyScope::IssuedThrough(c) => Some(c),
                 };
-                let until_secs = cmd.until.timestamp();
-                let until_nanos = cmd.until.timestamp_subsec_nanos() as i32;
-                let max_conn_lifetime = state.config.nip_fi.max_connection_lifetime_secs as i64;
-                let capacity = state.config.nip_fi.deferred_disconnect_capacity();
                 match state
                     .db
                     .record_nip_fi_disconnect_and_cancel(
                         &cmd.caller_iss,
                         &pubkey_bytes,
                         revoke_through,
-                        until_secs,
-                        until_nanos,
-                        max_conn_lifetime,
-                        capacity,
+                        cmd.until.timestamp(),
+                        cmd.until.timestamp_subsec_nanos() as i32,
+                        state.config.nip_fi.max_connection_lifetime_secs as i64,
+                        state.config.nip_fi.deferred_disconnect_capacity(),
                     )
                     .await
                 {

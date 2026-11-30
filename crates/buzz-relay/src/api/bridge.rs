@@ -11799,7 +11799,8 @@ pub(crate) mod postgres_tests {
                      (LIKE public.join_policy_acceptances INCLUDING ALL); \
                  CREATE TABLE {schema}.communities (LIKE public.communities INCLUDING ALL); \
                  CREATE TABLE {schema}.events (LIKE public.events INCLUDING ALL); \
-                 CREATE TABLE {schema}.event_mentions (LIKE public.event_mentions INCLUDING ALL);"
+                 CREATE TABLE {schema}.event_mentions (LIKE public.event_mentions INCLUDING ALL); \
+                 CREATE TABLE {schema}.scheduled_sends (LIKE public.scheduled_sends INCLUDING ALL);"
             )))
             .execute(state.db.pool())
             .await

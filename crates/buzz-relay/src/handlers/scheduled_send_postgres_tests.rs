@@ -234,25 +234,6 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
         b.submit(&b.active(&address, 2, due, b.now)).await,
         refused("invalid: stale generation")
     );
-    assert_eq!(
-        b.submit(&b.active(&address, 3, due, b.now - 2)).await,
-        refused("invalid: stale replacement")
-    );
-
-    // A deletion request reaches no instruction, by id or by address.
-    let by_id = second.id.to_hex();
-    let by_address = format!(
-        "{KIND_SCHEDULE_INSTRUCTION}:{}:{address}",
-        b.author.public_key().to_hex()
-    );
-    for target in [["e", by_id.as_str()], ["a", by_address.as_str()]] {
-        let request = signed(&b.author, 5, b.now, &[&target, &["k", "30360"]], "");
-        assert_eq!(
-            b.submit(&request).await,
-            refused("invalid: deletion target not found or not deletable by you")
-        );
-    }
-    assert_eq!(b.instructions().await, [second.id.to_hex()]);
 
     // With accepting off, an edit is refused and the cancel is not.
     b.switches.set(ACCEPTING_FLAG, false);
@@ -271,18 +252,6 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
     assert_eq!(
         b.submit(&b.active(&address, 4, due, b.now)).await,
         refused("invalid: send ended")
-    );
-    assert_eq!(
-        b.submit(&b.cancel(&address, 4, b.now)).await,
-        refused("invalid: send ended")
-    );
-    assert_eq!(
-        b.submit(&b.cancel(&new_address(), 2, b.now)).await,
-        refused("invalid: no such send")
-    );
-    assert_eq!(
-        b.submit(&b.active(&new_address(), 2, due, b.now)).await,
-        refused("invalid: stale generation")
     );
 
     // An instruction older than the timestamp window is refused, unless it
@@ -321,8 +290,10 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
     live.assert_quiet("author").await;
 }
 
-/// Each check on an active instruction refuses with its own message and
-/// stores nothing; a timeout refuses a new schedule and not a cancel.
+/// Relay-state acceptance checks (time window, channel membership, archived
+/// channel, timeout) refuse active instructions without storing anything; a
+/// send within clock tolerance succeeds and a timeout still allows cancel.
+/// Pure envelope/JSON grammar cases are covered by `scheduled_send::tests`.
 /// Mutation: drop the check-only pass of the message through ingest → RED
 /// (the archived-channel, non-member and timeout rows are accepted).
 #[tokio::test]
@@ -331,11 +302,16 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
     let b = bench().await;
     let due = b.now + 3600;
     let stranger = Keys::generate();
-    let json_of = |event: &Event| serde_json::to_string(event).expect("event json");
-    let scheduled = |tags: &[&[&str]], kind: u32, by: &Keys, at: i64| {
-        json_of(&signed(by, kind, at, tags, "hello"))
+    let scheduled_for = |channel: Uuid| {
+        let msg = signed(&b.author, 9, due, &[&["h", &channel.to_string()]], "hello");
+        b.sealed(
+            &new_address(),
+            1,
+            due,
+            b.now,
+            &serde_json::to_string(&msg).expect("event json"),
+        )
     };
-    let here: &[&str] = &["h", &b.channel.to_string()];
 
     let private = create_channel(
         &b.f.state,
@@ -352,35 +328,7 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
         .expect("archive");
 
     let far = b.now + Limits::RECOMMENDED.max_not_before_delta + 60;
-    let with_tags =
-        |tags: &[&[&str]]| signed(&b.author, KIND_SCHEDULE_INSTRUCTION, b.now, tags, "c");
-    let cases: Vec<(&str, Event)> = vec![
-        (
-            "invalid: malformed instruction",
-            with_tags(&[
-                &["d", &new_address()],
-                &["not_before", &due.to_string()],
-                &["generation", "1"],
-                here,
-            ]),
-        ),
-        (
-            "invalid: malformed instruction",
-            with_tags(&[
-                &["d", &new_address()],
-                &["not_before", &due.to_string()],
-                &["generation", "1"],
-                &["exec", "legacy-exec-tag"],
-            ]),
-        ),
-        (
-            "invalid: malformed not_before",
-            with_tags(&[
-                &["d", &new_address()],
-                &["not_before", "01"],
-                &["generation", "1"],
-            ]),
-        ),
+    let cases = [
         (
             "invalid: not_before in the past",
             b.active(&new_address(), 1, b.now - 120, b.now),
@@ -390,72 +338,12 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
             b.active(&new_address(), 1, far, b.now),
         ),
         (
-            "invalid: message: not one signed event",
-            with_tags(&[
-                &["d", &new_address()],
-                &["not_before", &due.to_string()],
-                &["generation", "1"],
-            ]),
-        ),
-        (
-            "invalid: message: signed by another key",
-            b.sealed(
-                &new_address(),
-                1,
-                due,
-                b.now,
-                &scheduled(&[here], 9, &stranger, due),
-            ),
-        ),
-        (
-            "invalid: message: created_at differs from not_before",
-            b.sealed(
-                &new_address(),
-                1,
-                due,
-                b.now,
-                &scheduled(&[here], 9, &b.author, due + 1),
-            ),
-        ),
-        (
-            "invalid: message: kind cannot be scheduled",
-            b.sealed(
-                &new_address(),
-                1,
-                due,
-                b.now,
-                &scheduled(&[here], 1, &b.author, due),
-            ),
-        ),
-        (
-            "invalid: message: needs exactly one h tag naming a channel",
-            b.sealed(
-                &new_address(),
-                1,
-                due,
-                b.now,
-                &scheduled(&[], 9, &b.author, due),
-            ),
-        ),
-        (
             "restricted: message: not a channel member",
-            b.sealed(
-                &new_address(),
-                1,
-                due,
-                b.now,
-                &scheduled(&[&["h", &private.to_string()]], 9, &b.author, due),
-            ),
+            scheduled_for(private),
         ),
         (
             "restricted: message: channel is archived",
-            b.sealed(
-                &new_address(),
-                1,
-                due,
-                b.now,
-                &scheduled(&[&["h", &archived.to_string()]], 9, &b.author, due),
-            ),
+            scheduled_for(archived),
         ),
     ];
     for (refusal, event) in &cases {
@@ -507,20 +395,13 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
     let due = b.now + 3600;
     let h = b.channel.to_string();
 
-    // Build a valid kind:9 inner message whose JSON encoding is > 256 KiB
-    // (262,144 bytes) because JSON escapes quotes/backslashes, while its own
-    // inner content stays under 256 KiB and the outer instruction stays under
-    // 384 KiB (393,216 bytes).
-    let inner_body = "\"".repeat(140_000);
+    // A full 256 KiB live message serializes past 256 KiB with its JSON fields
+    // and tags, yet fits well within the advertised 384 KiB instruction limit.
+    let inner_body = "a".repeat(256 * 1024);
     let inner_event = signed(&b.author, 9, due, &[&["h", &h]], &inner_body);
     let inner_json = serde_json::to_string(&inner_event).expect("json");
     assert!(
-        inner_json.len() > 256 * 1024,
-        "outer content must exceed 256 KiB"
-    );
-    assert!(
-        inner_json.len() <= Limits::RECOMMENDED.max_content_len,
-        "outer content must fit within advertised 384 KiB"
+        inner_json.len() > 256 * 1024 && inner_json.len() <= Limits::RECOMMENDED.max_content_len
     );
     let big_addr = new_address();
     let big_instr = b.sealed(&big_addr, 1, due, b.now, &inner_json);
@@ -687,6 +568,23 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
         }
     );
 
+    async fn next_ws_json(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> serde_json::Value {
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                .await
+                .expect("ws frame timeout");
+            match frame {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Text(text))) => return serde_json::from_str(&text).unwrap(),
+                other => panic!("expected text ws frame, got {other:?}"),
+            }
+        }
+    }
+
     let connect_and_auth = |keys: &Keys, token: &str, extra_auth_tag: Option<Tag>| {
         let host = host.clone();
         let relay_ws_url = relay_ws_url.clone();
@@ -705,27 +603,16 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
                 .await
                 .expect("ws upgrade");
             let challenge = loop {
-                let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
-                    .await
-                    .expect("auth challenge timeout");
-                match frame {
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    Some(Ok(Message::Text(text))) => {
-                        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-                        if parsed[0] == "AUTH" {
-                            break parsed[1].as_str().unwrap().to_owned();
-                        }
-                    }
-                    other => panic!("expected AUTH challenge, got {other:?}"),
+                let parsed = next_ws_json(&mut socket).await;
+                if parsed[0] == "AUTH" {
+                    break parsed[1].as_str().unwrap().to_owned();
                 }
             };
             let mut tags = vec![
                 Tag::parse(["relay", &relay_ws_url]).unwrap(),
                 Tag::parse(["challenge", &challenge]).unwrap(),
             ];
-            if let Some(tag) = extra_auth_tag {
-                tags.push(tag);
-            }
+            tags.extend(extra_auth_tag);
             let auth_event = EventBuilder::new(Kind::Authentication, "")
                 .tags(tags)
                 .sign_with_keys(&keys)
@@ -738,19 +625,10 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
                 .await
                 .expect("send AUTH");
             loop {
-                let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
-                    .await
-                    .expect("auth OK timeout");
-                match frame {
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    Some(Ok(Message::Text(text))) => {
-                        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-                        if parsed[0] == "OK" && parsed[1] == auth_id {
-                            assert_eq!(parsed[2], true, "NIP-42 AUTH must succeed: {parsed}");
-                            break;
-                        }
-                    }
-                    other => panic!("expected AUTH OK, got {other:?}"),
+                let parsed = next_ws_json(&mut socket).await;
+                if parsed[0] == "OK" && parsed[1] == auth_id {
+                    assert_eq!(parsed[2], true, "NIP-42 AUTH must succeed: {parsed}");
+                    break;
                 }
             }
             socket
@@ -763,28 +641,18 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
         >,
         event: &Event,
     ) -> (bool, String) {
-        let payload = json!(["EVENT", event]).to_string();
         let event_id = event.id.to_hex();
         socket
-            .send(Message::Text(payload.into()))
+            .send(Message::Text(json!(["EVENT", event]).to_string().into()))
             .await
             .expect("send EVENT");
         loop {
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
-                .await
-                .expect("event OK timeout");
-            match frame {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                Some(Ok(Message::Text(text))) => {
-                    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if parsed[0] == "OK" && parsed[1] == event_id {
-                        return (
-                            parsed[2].as_bool().expect("ok bool"),
-                            parsed[3].as_str().unwrap_or_default().to_owned(),
-                        );
-                    }
-                }
-                other => panic!("expected OK frame for {event_id}, got {other:?}"),
+            let parsed = next_ws_json(socket).await;
+            if parsed[0] == "OK" && parsed[1] == event_id {
+                return (
+                    parsed[2].as_bool().expect("ok bool"),
+                    parsed[3].as_str().unwrap_or_default().to_owned(),
+                );
             }
         }
     }

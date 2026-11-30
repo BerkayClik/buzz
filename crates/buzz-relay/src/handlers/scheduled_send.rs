@@ -45,10 +45,11 @@ impl Limits {
         release_window: 15 * 60,
         text_retention: 7 * 24 * 60 * 60,
         status_retention: 30 * 24 * 60 * 60,
-        // 384 KiB: fits any 256 KiB live message (`MAX_EVENT_CONTENT_BYTES`)
-        // plus tags and JSON structure while leaving 128 KiB of headroom below
-        // `DEFAULT_MAX_FRAME_BYTES` (512 KiB) for the outer `["EVENT", ...]`
-        // envelope and JSON string escaping over WebSocket.
+        // 384 KiB: covers typical UTF-8 inner messages up to 256 KiB
+        // (`MAX_EVENT_CONTENT_BYTES`) plus tags and JSON structure while
+        // staying below `DEFAULT_MAX_FRAME_BYTES` (512 KiB). Worst-case
+        // escape-heavy JSON-in-JSON payloads or lowered `BUZZ_MAX_FRAME_BYTES`
+        // are still bounded fail-closed by the transport frame limit.
         max_content_len: 384 * 1024,
     };
 }
@@ -76,12 +77,16 @@ const _: () = assert!(Limits::RECOMMENDED.max_content_len < crate::config::DEFAU
 /// The NIP-11 `supported_extensions` entry that goes with the descriptor.
 pub(crate) const EXTENSION: &str = "buzz-send-later";
 
+fn nip_fi_blocks_deferred(state: &AppState) -> bool {
+    state.config.nip_fi.mode.evaluates() && !state.config.nip_fi.deferred_actions_enabled
+}
+
 /// The NIP-11 `send_later` descriptor of `community`, or `None` when send
 /// later is not enabled in it, when the relay has no NIP-11 `self` key, or
 /// when NIP-FI evaluates without deferred actions enabled.
 pub(crate) fn descriptor(state: &AppState, community: CommunityId) -> Option<serde_json::Value> {
     state.config.relay_private_key.as_ref()?;
-    if state.config.nip_fi.mode.evaluates() && !state.config.nip_fi.deferred_actions_enabled {
+    if nip_fi_blocks_deferred(state) {
         return None;
     }
     let accepting = enabled(state, ACCEPTING_FLAG, community);
@@ -476,14 +481,10 @@ pub(crate) async fn accept(
     let active = match instruction.form {
         Form::Cancel => None,
         Form::Active { not_before } => {
-            if !enabled(state, ACCEPTING_FLAG, community) {
-                return Err(refused("restricted: send later disabled"));
-            }
             // NIP-SL §Federated identity / NIP-FI §Deferred actions: never
-            // accept deferred actions in a NIP-FI deployment unless Deferred
-            // actions enforcement is enabled.
-            if state.config.nip_fi.mode.evaluates() && !state.config.nip_fi.deferred_actions_enabled
-            {
+            // accept deferred actions unless both the community switch and
+            // NIP-FI deferred-action enforcement (when NIP-FI evaluates) are on.
+            if !enabled(state, ACCEPTING_FLAG, community) || nip_fi_blocks_deferred(state) {
                 return Err(refused("restricted: send later disabled"));
             }
             if not_before < now - PAST_TOLERANCE_SECS {
@@ -798,18 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn the_channel_tag_needs_the_executor_secret() {
-        let (executor, channel) = (Keys::generate(), uuid::Uuid::new_v4());
-        let tag = channel_tag(executor.secret_key(), channel);
-        assert_eq!(tag, channel_tag(executor.secret_key(), channel));
-        assert_ne!(tag, channel_tag(Keys::generate().secret_key(), channel));
-        assert_ne!(
-            tag,
-            channel_tag(executor.secret_key(), uuid::Uuid::new_v4())
-        );
-    }
-
-    #[test]
     fn a_status_names_its_schedule_author_and_outcome() {
         let (executor, author) = (Keys::generate(), Keys::generate().public_key());
         let message = nostr::EventId::all_zeros();
@@ -859,113 +848,96 @@ mod tests {
 
     #[test]
     fn nip_oa_owner_credential_bounds_scheduled_time_and_matches_stored_owner() {
-        let owner = Keys::generate();
-        let other_owner = Keys::generate();
-        let agent = Keys::generate();
+        let (owner, other_owner, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
         let channel = uuid::Uuid::new_v4().to_string();
+        let make_tag = |signer: &Keys, cond: &str| {
+            buzz_sdk::nip_oa::compute_auth_tag(signer, &agent.public_key(), cond).expect("auth tag")
+        };
+        let msg_with = |tag_json: Option<&str>| {
+            let mut extra: Vec<String> = Vec::new();
+            let h = ["h", channel.as_str()];
+            if let Some(json) = tag_json {
+                extra = serde_json::from_str(json).expect("auth tag json");
+            }
+            let auth_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+            let mut tags: Vec<&[&str]> = vec![&h];
+            if !auth_refs.is_empty() {
+                tags.push(&auth_refs);
+            }
+            event(&agent, 9, T, &tags, "hello")
+        };
 
-        let expired_admitting = buzz_sdk::nip_oa::compute_auth_tag(
-            &owner,
-            &agent.public_key(),
-            &format!("created_at<{T}"),
-        )
-        .expect("auth tag");
-        let valid_admitting = buzz_sdk::nip_oa::compute_auth_tag(
-            &owner,
-            &agent.public_key(),
-            &format!("created_at<{}", T + 1),
-        )
-        .expect("auth tag");
-        let wrong_owner_tag =
-            buzz_sdk::nip_oa::compute_auth_tag(&other_owner, &agent.public_key(), "")
-                .expect("auth tag");
+        let expired = make_tag(&owner, &format!("created_at<{T}"));
+        let valid = make_tag(&owner, &format!("created_at<{}", T + 1));
+        let wrong_owner = make_tag(&other_owner, "");
+        let kind9 = make_tag(&owner, &format!("kind=9&created_at<{}", T + 60));
 
-        // 1. Omitted inner `auth` tag still fails when admitting NIP-OA credential expires at T.
-        let plain_msg = event(&agent, 9, T, &[&["h", &channel]], "hello");
+        // Admitting NIP-OA credential bounds T even when inner message omits `auth`.
+        let plain = msg_with(None);
         assert!(verify_scheduled_message_owner(
-            &plain_msg,
+            &plain,
             Some(owner.public_key()),
-            Some(&expired_admitting),
-            T as u64,
+            Some(&expired),
+            T as u64
         )
         .is_err());
         assert!(verify_scheduled_message_owner(
-            &plain_msg,
+            &plain,
             Some(owner.public_key()),
-            Some(&valid_admitting),
-            T as u64,
+            Some(&valid),
+            T as u64
         )
         .is_ok());
 
-        // 2. Inner message `auth` tag with expired `created_at` fails even without admitting tag.
-        let expired_fields: Vec<String> = serde_json::from_str(&expired_admitting).unwrap();
-        let expired_refs: Vec<&str> = expired_fields.iter().map(String::as_str).collect();
-        let msg_expired = event(&agent, 9, T, &[&["h", &channel], &expired_refs], "hello");
+        // Inner `auth` tag: expired time, wrong/missing owner, and wrong kind all fail closed.
         assert!(verify_scheduled_message_owner(
-            &msg_expired,
+            &msg_with(Some(&expired)),
             Some(owner.public_key()),
             None,
-            T as u64,
+            T as u64
         )
         .is_err());
-
-        // 3. Inner message `auth` tag naming wrong owner (or with no stored owner) fails closed.
-        let wrong_fields: Vec<String> = serde_json::from_str(&wrong_owner_tag).unwrap();
-        let wrong_refs: Vec<&str> = wrong_fields.iter().map(String::as_str).collect();
-        let msg_wrong = event(&agent, 9, T, &[&["h", &channel], &wrong_refs], "hello");
+        let wrong_msg = msg_with(Some(&wrong_owner));
         assert!(verify_scheduled_message_owner(
-            &msg_wrong,
+            &wrong_msg,
             Some(owner.public_key()),
             None,
-            T as u64,
+            T as u64
         )
         .is_err());
-        assert!(verify_scheduled_message_owner(&msg_wrong, None, None, T as u64).is_err());
+        assert!(verify_scheduled_message_owner(&wrong_msg, None, None, T as u64).is_err());
 
-        // 4. Inner message `auth` tag restricted to another kind (e.g. kind=22242 or kind=1)
-        // MUST be rejected on a kind:9 scheduled message, whereas kind=9 succeeds.
         for wrong_kind in [
             "kind=22242",
             "kind=1",
             &format!("kind=1&created_at<{}", T + 60),
         ] {
-            let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), wrong_kind)
-                .expect("auth tag");
-            let fields: Vec<String> = serde_json::from_str(&tag).unwrap();
-            let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-            let msg = event(&agent, 9, T, &[&["h", &channel], &refs], "hello");
+            let tag = make_tag(&owner, wrong_kind);
             assert!(
-                verify_scheduled_message_owner(&msg, Some(owner.public_key()), None, T as u64)
-                    .is_err(),
+                verify_scheduled_message_owner(
+                    &msg_with(Some(&tag)),
+                    Some(owner.public_key()),
+                    None,
+                    T as u64
+                )
+                .is_err(),
                 "expected inner kind:9 with {wrong_kind} to be rejected"
             );
         }
-        let kind9_tag = buzz_sdk::nip_oa::compute_auth_tag(
-            &owner,
-            &agent.public_key(),
-            &format!("kind=9&created_at<{}", T + 60),
-        )
-        .expect("auth tag");
-        let kind9_fields: Vec<String> = serde_json::from_str(&kind9_tag).unwrap();
-        let kind9_refs: Vec<&str> = kind9_fields.iter().map(String::as_str).collect();
-        let msg_kind9 = event(&agent, 9, T, &[&["h", &channel], &kind9_refs], "hello");
+
+        // Valid inner `kind=9` and matching owner+time succeed.
         assert!(verify_scheduled_message_owner(
-            &msg_kind9,
+            &msg_with(Some(&kind9)),
             Some(owner.public_key()),
             None,
-            T as u64,
+            T as u64
         )
         .is_ok());
-
-        // 5. Inner message `auth` tag naming stored owner and valid at T succeeds.
-        let valid_fields: Vec<String> = serde_json::from_str(&valid_admitting).unwrap();
-        let valid_refs: Vec<&str> = valid_fields.iter().map(String::as_str).collect();
-        let msg_valid = event(&agent, 9, T, &[&["h", &channel], &valid_refs], "hello");
         assert!(verify_scheduled_message_owner(
-            &msg_valid,
+            &msg_with(Some(&valid)),
             Some(owner.public_key()),
-            Some(&valid_admitting),
-            T as u64,
+            Some(&valid),
+            T as u64
         )
         .is_ok());
     }

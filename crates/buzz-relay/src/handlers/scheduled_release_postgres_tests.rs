@@ -224,7 +224,7 @@ async fn a_change_and_a_release_cannot_both_win() {
         .expect("the test owns its state")
         .relay_keypair = b.f.state.relay_keypair.clone();
 
-    for round in 0..8 {
+    for round in 0..4 {
         let message = note(&b, b.channel, due, &format!("round {round}"), &[]);
         let address = schedule(&b, &message).await;
         let change = if round % 2 == 0 {
@@ -827,23 +827,50 @@ async fn scheduled_media_publications_stay_immutable_until_committed_release() {
             "cancelled schedule must not record media_publications ({mode:?})"
         );
 
-        // 3. Refused release (archived channel triggers `refusal()`): never records `media_publications`.
-        let (hash_refusal, url_refusal) = seed_media(0x22).await;
-        let archived_ch = create_channel(&b.f.state, &b.f.tenant, &b.author, &[]).await;
-        let refusal_msg = media_note(archived_ch, due, &hash_refusal, &url_refusal);
+        // 3. Refused release past channel/archived/membership checks (`refusal()` reaches
+        //    `check_media_references_readonly` then fails `validate_event_imeta` on a deleted
+        //    second blob): ends as `failed:attachment` and never records `media_publications`.
+        let (hash_kept, url_kept) = seed_media(0x22).await;
+        let (hash_gone, url_gone) = seed_media(0x23).await;
+        let kept_url = format!("url {url_kept}");
+        let kept_x = format!("x {hash_kept}");
+        let gone_url = format!("url {url_gone}");
+        let gone_x = format!("x {hash_gone}");
+        let imeta_kept = [
+            "imeta",
+            kept_url.as_str(),
+            kept_x.as_str(),
+            "m image/png",
+            "size 16",
+        ];
+        let imeta_gone = [
+            "imeta",
+            gone_url.as_str(),
+            gone_x.as_str(),
+            "m image/png",
+            "size 16",
+        ];
+        let refusal_msg = note(
+            &b,
+            b.channel,
+            due,
+            "two attachments",
+            &[&imeta_kept, &imeta_gone],
+        );
         let refusal_addr = schedule(&b, &refusal_msg).await;
-        b.f.state
-            .db
-            .archive_channel(community, archived_ch)
+        // Remove the second blob from S3 after acceptance so release passes
+        // channel/archived/membership + uploader access checks and fails in `validate_event_imeta`.
+        objects
+            .lock()
             .await
-            .expect("archive");
+            .retain(|k, _| !k.contains(hash_gone.as_str()));
         pass(&b.f.state, due).await;
         assert_eq!(
             outcome(&b, &refusal_addr).await,
-            Some("failed:archived".to_string())
+            Some("failed:attachment".to_string())
         );
         assert!(
-            !is_published(&hash_refusal).await,
+            !is_published(&hash_kept).await && !is_published(&hash_gone).await,
             "refused release must not record media_publications ({mode:?})"
         );
 

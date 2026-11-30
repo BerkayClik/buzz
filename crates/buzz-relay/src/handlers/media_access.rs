@@ -24,6 +24,13 @@ pub(crate) async fn check_media_references_readonly(
     validate_media_references_inner(tenant, state, event, false).await
 }
 
+fn publication_hashes_for(tenant: &TenantContext, state: &AppState, event: &Event) -> Vec<String> {
+    let base = crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
+    buzz_core::media::publication_hashes(event, &base)
+        .into_iter()
+        .collect()
+}
+
 /// Record media publications inside an open scheduled-release transaction in
 /// `Enforce` mode so publication markers commit atomically with the stored
 /// message and roll back on lost cancel/replacement races.
@@ -37,16 +44,11 @@ pub(crate) async fn record_media_publications_in_transaction(
     if mode != MediaReadMode::Enforce {
         return Ok(());
     }
-    let base = crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
-    let hashes: Vec<String> = buzz_core::media::publication_hashes(event, &base)
-        .into_iter()
-        .collect();
-    if hashes.is_empty() {
-        return Ok(());
-    }
-    if buzz_db::media::record_media_publications_in_transaction(tx, &hashes)
-        .await
-        .is_err()
+    let hashes = publication_hashes_for(tenant, state, event);
+    if !hashes.is_empty()
+        && buzz_db::media::record_media_publications_in_transaction(tx, &hashes)
+            .await
+            .is_err()
     {
         metrics::counter!("buzz_media_publication_access_total", "mode" => mode.label(), "reason" => "record_error").increment(1);
         return Err(IngestError::Internal(
@@ -68,10 +70,7 @@ pub(crate) async fn record_media_publications_shadow(
     if mode != MediaReadMode::Shadow {
         return;
     }
-    let base = crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
-    let hashes: Vec<String> = buzz_core::media::publication_hashes(event, &base)
-        .into_iter()
-        .collect();
+    let hashes = publication_hashes_for(tenant, state, event);
     if !hashes.is_empty()
         && state
             .db

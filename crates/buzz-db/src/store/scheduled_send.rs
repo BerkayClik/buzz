@@ -53,17 +53,17 @@ impl ScheduleState {
     }
 
     fn parse(value: &str) -> Result<Self> {
-        [
-            Self::Pending,
-            Self::Sent,
-            Self::Failed,
-            Self::Missed,
-            Self::Cancelled,
-            Self::AuthorCancelled,
-        ]
-        .into_iter()
-        .find(|state| state.as_str() == value)
-        .ok_or_else(|| DbError::InvalidData(format!("unknown schedule state {value}")))
+        match value {
+            "pending" => Ok(Self::Pending),
+            "sent" => Ok(Self::Sent),
+            "failed" => Ok(Self::Failed),
+            "missed" => Ok(Self::Missed),
+            "cancelled" => Ok(Self::Cancelled),
+            "author_cancelled" => Ok(Self::AuthorCancelled),
+            _ => Err(DbError::InvalidData(format!(
+                "unknown schedule state {value}"
+            ))),
+        }
     }
 }
 
@@ -291,6 +291,36 @@ async fn delete_schedule_event(
     Ok(())
 }
 
+/// Delete the stored `kind:30360` instruction event for each returned row.
+async fn delete_instruction_rows(
+    tx: &mut AdmittedTx,
+    rows: &[sqlx::postgres::PgRow],
+) -> Result<()> {
+    for row in rows {
+        let id: Vec<u8> = row.try_get("instruction_id")?;
+        delete_schedule_event(
+            tx,
+            KIND_SCHEDULE_INSTRUCTION,
+            &id,
+            row.try_get("instruction_created_at")?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Read the current time from the durable storage clock (`clock_timestamp()`).
+async fn storage_clock_now_on(conn: &mut sqlx::PgConnection) -> Result<(i64, i32)> {
+    let row = sqlx::query(
+        "SELECT FLOOR(EXTRACT(EPOCH FROM ts))::bigint AS secs, \
+                FLOOR((EXTRACT(EPOCH FROM ts) - FLOOR(EXTRACT(EPOCH FROM ts))) * 1000000000)::int AS nanos \
+         FROM (SELECT clock_timestamp() AS ts) t",
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok((row.try_get("secs")?, row.try_get("nanos")?))
+}
+
 /// Store a schedule event, which no other writer stores.
 async fn insert_schedule_event(tx: &mut AdmittedTx, event: &Event) -> Result<()> {
     let (_, inserted) = crate::event::insert_event_in_transaction(tx, event, None).await?;
@@ -346,17 +376,19 @@ async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -
     .bind(i64::from(max))
     .fetch_all(tx.conn())
     .await?;
-    for row in &erased {
-        let id: Vec<u8> = row.try_get("instruction_id")?;
-        delete_schedule_event(
-            tx,
-            KIND_SCHEDULE_INSTRUCTION,
-            &id,
-            row.try_get("instruction_created_at")?,
-        )
-        .await?;
+    delete_instruction_rows(tx, &erased).await
+}
+
+fn advisory_lock_key(domain: &[u8], parts: &[&[u8]]) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    for part in parts {
+        hasher.update(part);
     }
-    Ok(())
+    let digest = hasher.finalize();
+    i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 /// Transaction-scoped advisory lock key for serializing per-issuer disconnect
@@ -367,27 +399,16 @@ async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -
 ///   2. `nip_fi_lock_key(issuer, pubkey)` (sorted ascending when two pubkeys)
 ///   3. community deletion lock via `AdmittedTx` (sorted ascending by community)
 fn nip_fi_issuer_lock_key(issuer: &str) -> i64 {
-    let mut hasher = Sha256::new();
-    hasher.update(b"buzz_nip_fi_deferred_issuer\0");
-    hasher.update(issuer.as_bytes());
-    let digest = hasher.finalize();
-    i64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    advisory_lock_key(b"buzz_nip_fi_deferred_issuer\0", &[issuer.as_bytes()])
 }
 
 /// Transaction-scoped advisory lock key for serializing NIP-FI deferred-action
 /// acceptance against disconnect commands for `(issuer, pubkey)`.
 fn nip_fi_lock_key(issuer: &str, pubkey: &[u8; 32]) -> i64 {
-    let mut hasher = Sha256::new();
-    hasher.update(b"buzz_nip_fi_deferred_action\0");
-    hasher.update(issuer.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(pubkey);
-    let digest = hasher.finalize();
-    i64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    advisory_lock_key(
+        b"buzz_nip_fi_deferred_action\0",
+        &[issuer.as_bytes(), b"\0", pubkey],
+    )
 }
 
 async fn acquire_nip_fi_locks(
@@ -434,13 +455,9 @@ async fn is_admission_fenced(
              SELECT 1 FROM nip_fi_disconnects \
              WHERE issuer = $1 \
                AND target_pubkey = ANY($2) \
-               AND (revoke_through IS NULL \
-                    OR $3 < revoke_through \
-                    OR ($3 = revoke_through AND $4 = 0)) \
-               AND ( \
-                    ($5 < recorded_at_secs OR ($5 = recorded_at_secs AND $6 <= recorded_at_nanos)) \
-                    OR ($5 < until_secs OR ($5 = until_secs AND $6 < until_nanos)) \
-               ) \
+               AND (revoke_through IS NULL OR ($3, $4) <= (revoke_through, 0)) \
+               AND (($5, $6) <= (recorded_at_secs, recorded_at_nanos) \
+                    OR ($5, $6) < (until_secs, until_nanos)) \
          )",
     )
     .bind(fi.issuer)
@@ -651,23 +668,6 @@ async fn end_pending(
     Ok(true)
 }
 
-/// The relay cancellation of a community's pending schedules, up to the
-/// predicate that selects them (`$2`).
-macro_rules! cancel_pending_sql {
-    () => {
-        "UPDATE scheduled_sends SET state = 'cancelled', reason = $3, slot = NULL, \
-             channel_tag = NULL, ended_at = $4, instruction_stored = false \
-         WHERE community_id = $1 AND state = 'pending' AND "
-    };
-}
-
-/// The instruction keys a cancellation returns for erasure.
-macro_rules! cancelled_instruction_sql {
-    () => {
-        " RETURNING instruction_id, instruction_created_at"
-    };
-}
-
 /// Which pending schedules of a community the relay cancels.
 #[derive(Clone, Copy, Debug)]
 pub enum CancelTarget<'a> {
@@ -689,23 +689,19 @@ pub async fn cancel_schedules_in_transaction(
     reason: &str,
     now: i64,
 ) -> Result<u64> {
+    const BY_PUBKEY: &str = "UPDATE scheduled_sends \
+         SET state = 'cancelled', reason = $3, slot = NULL, \
+             channel_tag = NULL, ended_at = $4, instruction_stored = false \
+         WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
+         RETURNING instruction_id, instruction_created_at";
+    const BY_CHANNEL: &str = "UPDATE scheduled_sends \
+         SET state = 'cancelled', reason = $3, slot = NULL, \
+             channel_tag = NULL, ended_at = $4, instruction_stored = false \
+         WHERE community_id = $1 AND state = 'pending' AND channel_tag = $2 \
+         RETURNING instruction_id, instruction_created_at";
     let (statement, key): (&'static str, &[u8]) = match target {
-        CancelTarget::Pubkey(pubkey) => (
-            concat!(
-                cancel_pending_sql!(),
-                "(author = $2 OR owner = $2)",
-                cancelled_instruction_sql!()
-            ),
-            pubkey,
-        ),
-        CancelTarget::Channel(tag) => (
-            concat!(
-                cancel_pending_sql!(),
-                "channel_tag = $2",
-                cancelled_instruction_sql!()
-            ),
-            tag.as_slice(),
-        ),
+        CancelTarget::Pubkey(pubkey) => (BY_PUBKEY, pubkey),
+        CancelTarget::Channel(tag) => (BY_CHANNEL, tag.as_slice()),
     };
     let cancelled = sqlx::query(statement)
         .bind(tx.community().as_uuid())
@@ -714,16 +710,7 @@ pub async fn cancel_schedules_in_transaction(
         .bind(now)
         .fetch_all(tx.conn())
         .await?;
-    for row in &cancelled {
-        let id: Vec<u8> = row.try_get("instruction_id")?;
-        delete_schedule_event(
-            tx,
-            KIND_SCHEDULE_INSTRUCTION,
-            &id,
-            row.try_get("instruction_created_at")?,
-        )
-        .await?;
-    }
+    delete_instruction_rows(tx, &cancelled).await?;
     Ok(cancelled.len() as u64)
 }
 
@@ -784,16 +771,8 @@ async fn expire_in_transaction(
     .bind(status_cutoff)
     .fetch_all(tx.conn())
     .await?;
-    for row in erased.iter().chain(&removed) {
-        let id: Vec<u8> = row.try_get("instruction_id")?;
-        delete_schedule_event(
-            tx,
-            KIND_SCHEDULE_INSTRUCTION,
-            &id,
-            row.try_get("instruction_created_at")?,
-        )
-        .await?;
-    }
+    delete_instruction_rows(tx, &erased).await?;
+    delete_instruction_rows(tx, &removed).await?;
     for row in &removed {
         let status: Option<Vec<u8>> = row.try_get("status_id")?;
         let created_at: Option<i64> = row.try_get("status_created_at")?;
@@ -1105,14 +1084,7 @@ impl Db {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Authorization)
                 .await?;
-        let row = sqlx::query(
-            "SELECT FLOOR(EXTRACT(EPOCH FROM ts))::bigint AS secs, \
-                    FLOOR((EXTRACT(EPOCH FROM ts) - FLOOR(EXTRACT(EPOCH FROM ts))) * 1000000000)::int AS nanos \
-             FROM (SELECT clock_timestamp() AS ts) t",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        Ok((row.try_get("secs")?, row.try_get("nanos")?))
+        storage_clock_now_on(&mut conn).await
     }
 
     /// Atomically commit a NIP-FI disconnect record and cancel every pending
@@ -1151,15 +1123,7 @@ impl Db {
             .await?;
 
         // Sample `recorded_at` from the durable storage clock inside the tx.
-        let clock_row = sqlx::query(
-            "SELECT FLOOR(EXTRACT(EPOCH FROM ts))::bigint AS secs, \
-                    FLOOR((EXTRACT(EPOCH FROM ts) - FLOOR(EXTRACT(EPOCH FROM ts))) * 1000000000)::int AS nanos \
-             FROM (SELECT clock_timestamp() AS ts) t",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let recorded_at_secs: i64 = clock_row.try_get("secs")?;
-        let recorded_at_nanos: i32 = clock_row.try_get("nanos")?;
+        let (recorded_at_secs, recorded_at_nanos) = storage_clock_now_on(&mut tx).await?;
 
         // Prune expired records for this issuer.
         sqlx::query("DELETE FROM nip_fi_disconnects WHERE issuer = $1 AND retain_until_secs <= $2")
@@ -1183,14 +1147,10 @@ impl Db {
                  WHERE issuer = $1 AND target_pubkey = $2 \
                    AND (revoke_through IS NULL \
                         OR ($3::bigint IS NOT NULL AND revoke_through >= $3)) \
-                   AND ( \
-                        ($4 < recorded_at_secs OR ($4 = recorded_at_secs AND $5 <= recorded_at_nanos)) \
-                        OR ($4 < until_secs OR ($4 = until_secs AND $5 < until_nanos)) \
-                   ) \
-                   AND ( \
-                        ($6 < recorded_at_secs OR ($6 = recorded_at_secs AND $7 <= recorded_at_nanos)) \
-                        OR ($6 < until_secs OR ($6 = until_secs AND $7 <= until_nanos)) \
-                   ) \
+                   AND (($4, $5) <= (recorded_at_secs, recorded_at_nanos) \
+                        OR ($4, $5) < (until_secs, until_nanos)) \
+                   AND (($6, $7) <= (recorded_at_secs, recorded_at_nanos) \
+                        OR ($6, $7) <= (until_secs, until_nanos)) \
                    AND retain_until_secs >= $8 \
              )",
         )
@@ -1214,14 +1174,10 @@ impl Db {
                  WHERE issuer = $1 AND target_pubkey = $2 \
                    AND ($3::bigint IS NULL \
                         OR (revoke_through IS NOT NULL AND revoke_through <= $3)) \
-                   AND ( \
-                        (recorded_at_secs < $4 OR (recorded_at_secs = $4 AND recorded_at_nanos <= $5)) \
-                        OR (recorded_at_secs < $6 OR (recorded_at_secs = $6 AND recorded_at_nanos < $7)) \
-                   ) \
-                   AND ( \
-                        (until_secs < $4 OR (until_secs = $4 AND until_nanos <= $5)) \
-                        OR (until_secs < $6 OR (until_secs = $6 AND until_nanos <= $7)) \
-                   ) \
+                   AND ((recorded_at_secs, recorded_at_nanos) <= ($4, $5) \
+                        OR (recorded_at_secs, recorded_at_nanos) < ($6, $7)) \
+                   AND ((until_secs, until_nanos) <= ($4, $5) \
+                        OR (until_secs, until_nanos) <= ($6, $7)) \
                    AND retain_until_secs <= $8",
             )
             .bind(issuer)
@@ -1271,9 +1227,7 @@ impl Db {
             "SELECT DISTINCT community_id FROM scheduled_sends \
              WHERE state = 'pending' AND issuer = $1 \
                AND (author = $2 OR owner = $2) \
-               AND ($3::bigint IS NULL \
-                    OR iat_secs < $3 \
-                    OR (iat_secs = $3 AND iat_nanos = 0)) \
+               AND ($3::bigint IS NULL OR (iat_secs, iat_nanos) <= ($3, 0)) \
              ORDER BY community_id ASC",
         )
         .bind(issuer)
@@ -1299,9 +1253,7 @@ impl Db {
                      slot = NULL, ended_at = $5, instruction_stored = false \
                  WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
                    AND (author = $3 OR owner = $3) \
-                   AND ($4::bigint IS NULL \
-                        OR iat_secs < $4 \
-                        OR (iat_secs = $4 AND iat_nanos = 0)) \
+                   AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0)) \
                  RETURNING instruction_id, instruction_created_at",
             )
             .bind(community_uuid)
@@ -1311,16 +1263,7 @@ impl Db {
             .bind(recorded_at_secs)
             .fetch_all(admitted.conn())
             .await?;
-            for row in &cancelled {
-                let id: Vec<u8> = row.try_get("instruction_id")?;
-                delete_schedule_event(
-                    &mut admitted,
-                    KIND_SCHEDULE_INSTRUCTION,
-                    &id,
-                    row.try_get("instruction_created_at")?,
-                )
-                .await?;
-            }
+            delete_instruction_rows(&mut admitted, &cancelled).await?;
             total_cancelled += cancelled.len() as u64;
             tx = admitted.into_transaction();
         }

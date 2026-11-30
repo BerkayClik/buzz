@@ -55,11 +55,7 @@ pub(crate) struct Release<'a> {
     pub now: i64,
 }
 
-/// Why a release cannot be decided now. The schedule stays pending and a
-/// later pass takes it up again.
-type Later = String;
-
-fn later(error: DbError) -> Later {
+fn db_err(error: DbError) -> String {
     format!("database error: {}", error.kind())
 }
 
@@ -198,29 +194,36 @@ pub(crate) async fn publish_cancellations(state: &Arc<AppState>, now: i64) -> Re
             schedule_id: &cancelled.schedule_id,
             generation: cancelled.generation,
         };
-        let tenant = TenantContext::resolved(cancelled.community_id, cancelled.host.clone());
-        let stored = async {
-            let status = status(state, &schedule, Outcome::Cancelled(&cancelled.reason), now)?;
-            let stored = state
-                .db
-                .store_cancellation_status(
-                    cancelled.community_id,
-                    schedule.author,
-                    schedule.schedule_id,
-                    &status,
-                )
-                .await
-                .map_err(later)?;
-            Ok::<_, Later>(stored.then_some(status))
+        let status = match status(state, &schedule, Outcome::Cancelled(&cancelled.reason), now) {
+            Ok(status) => status,
+            Err(reason) => {
+                warn!(community = %cancelled.community_id, "schedule status deferred: {reason}");
+                continue;
+            }
         };
-        match stored.await {
-            Ok(Some(status)) => {
+        match state
+            .db
+            .store_cancellation_status(
+                cancelled.community_id,
+                schedule.author,
+                schedule.schedule_id,
+                &status,
+            )
+            .await
+        {
+            Ok(true) => {
+                let tenant =
+                    TenantContext::resolved(cancelled.community_id, cancelled.host.clone());
                 deliver(&tenant, state, &status).await;
                 count("cancelled");
             }
-            Ok(None) => {}
-            Err(reason) => {
-                warn!(community = %cancelled.community_id, "schedule status deferred: {reason}");
+            Ok(false) => {}
+            Err(error) => {
+                warn!(
+                    community = %cancelled.community_id,
+                    "schedule status deferred: {}",
+                    db_err(error)
+                );
             }
         }
     }
@@ -233,7 +236,7 @@ fn status(
     schedule: &PendingSchedule<'_>,
     outcome: Outcome<'_>,
     now: i64,
-) -> Result<Event, Later> {
+) -> Result<Event, String> {
     let author = PublicKey::from_slice(schedule.author).map_err(|e| e.to_string())?;
     status_event(
         &state.relay_keypair,
@@ -255,7 +258,7 @@ async fn end_unsent(
     schedule: &PendingSchedule<'_>,
     reason: Option<&str>,
     now: i64,
-) -> Result<(), Later> {
+) -> Result<(), String> {
     let (ended, outcome) = match reason {
         Some(reason) => (ScheduleState::Failed, Outcome::Failed(reason)),
         None => (ScheduleState::Missed, Outcome::Missed),
@@ -273,7 +276,7 @@ async fn end_unsent(
             now,
         )
         .await
-        .map_err(later)?;
+        .map_err(db_err)?;
     if applied {
         deliver(tenant, state, &status).await;
         count(ended.as_str());
@@ -310,7 +313,7 @@ pub(super) async fn release(
         .db
         .claim_schedule(community, &schedule, now, held_until)
         .await
-        .map_err(later)?
+        .map_err(db_err)?
     {
         return Ok(());
     }
@@ -319,7 +322,7 @@ pub(super) async fn release(
         .db
         .get_event_by_id_for_event_write(community, &due.instruction_id)
         .await
-        .map_err(later)?
+        .map_err(db_err)?
         .ok_or("the instruction is not stored")?;
     let Ok(Instruction {
         form: Form::Active { not_before },
@@ -348,7 +351,7 @@ pub(super) async fn release(
         let owner_restriction = state
             .restriction_state_cached(community, &owner_bytes)
             .await
-            .map_err(later)?;
+            .map_err(db_err)?;
         if owner_restriction.banned {
             return cancel(
                 state,
@@ -375,7 +378,7 @@ pub(super) async fn release(
             .db
             .is_pubkey_allowed(community, &due.author)
             .await
-            .map_err(later)?;
+            .map_err(db_err)?;
         if !allowed {
             return end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await;
         }
@@ -402,7 +405,7 @@ pub(super) async fn release(
             .db
             .get_agent_channel_policy(community, &due.author)
             .await
-            .map_err(later)?
+            .map_err(db_err)?
             .is_some_and(|(_, owner)| owner.is_some());
     let per_minute = if is_agent {
         rates.agent_standard_messages_per_min
@@ -471,13 +474,13 @@ async fn cancel(
     target: CancelTarget<'_>,
     reason: &str,
     now: i64,
-) -> Result<(), Later> {
+) -> Result<(), String> {
     state
         .db
         .cancel_schedules(community, target, reason, now)
         .await
         .map(drop)
-        .map_err(later)
+        .map_err(db_err)
 }
 
 /// Why the checks of a live send refuse a scheduled message for good.
@@ -496,13 +499,13 @@ async fn refusal(
     tenant: &TenantContext,
     message: &Event,
     channel: Uuid,
-) -> Result<Refusal, Later> {
+) -> Result<Refusal, String> {
     let community = tenant.community();
     let author = message.pubkey.to_bytes();
     let restriction = state
         .restriction_state_cached(community, &author)
         .await
-        .map_err(later)?;
+        .map_err(db_err)?;
     if restriction
         .muted_until
         .is_some_and(|until| until > chrono::Utc::now())
@@ -516,7 +519,7 @@ async fn refusal(
     {
         Ok(row) => row,
         Err(DbError::ChannelNotFound(_)) => return Ok(Refusal::ChannelDeleted),
-        Err(e) => return Err(later(e)),
+        Err(e) => return Err(db_err(e)),
     };
     if row.archived_at.is_some() {
         return Ok(Refusal::Failed("archived"));

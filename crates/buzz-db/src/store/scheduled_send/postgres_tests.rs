@@ -122,8 +122,17 @@ impl Fixture {
     }
 
     async fn state(&self, author: &Keys, schedule: &str) -> ScheduleState {
+        self.state_in(self.community, author, schedule).await
+    }
+
+    async fn state_in(
+        &self,
+        community: CommunityId,
+        author: &Keys,
+        schedule: &str,
+    ) -> ScheduleState {
         self.db
-            .schedule_head(self.community, &author.public_key().to_bytes(), schedule)
+            .schedule_head(community, &author.public_key().to_bytes(), schedule)
             .await
             .expect("head")
             .expect("schedule exists")
@@ -676,29 +685,23 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
             .expect("second community")
             .id;
 
-    let owner = Keys::generate();
-    let agent = Keys::generate();
-    let other_user = Keys::generate();
-    let iss_a_owned = format!("https://issuer-a-{}.example", Uuid::new_v4().simple());
-    let iss_b_owned = format!("https://issuer-b-{}.example", Uuid::new_v4().simple());
-    let iss_a = iss_a_owned.as_str();
-    let iss_b = iss_b_owned.as_str();
+    let (owner, agent, other_user) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let owner_pk = owner.public_key().to_bytes();
+    let iss_a = format!("https://issuer-a-{}.example", Uuid::new_v4().simple());
+    let iss_b = format!("https://issuer-b-{}.example", Uuid::new_v4().simple());
     let cutoff: i64 = 1_800_000_000;
-    let (now_secs, now_nanos) = f.db.storage_clock_now().await.expect("storage clock");
+    let now = f.db.storage_clock_now().await.expect("storage clock");
 
     let store_fi = |community: CommunityId,
                     signer: &Keys,
                     schedule: &str,
                     issuer: &str,
-                    iat_secs: i64,
-                    iat_nanos: i32,
-                    adm_secs: i64,
-                    adm_nanos: i32,
+                    iat: (i64, i32),
+                    adm: (i64, i32),
                     recorded_owner: Option<[u8; 32]>| {
         let db = f.db.clone();
         let ev = instruction_event(signer, schedule, 1);
-        let schedule = schedule.to_string();
-        let issuer = issuer.to_string();
+        let (schedule, issuer) = (schedule.to_string(), issuer.to_string());
         async move {
             let instruction = ScheduleInstruction {
                 event: &ev,
@@ -711,10 +714,10 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
                 }),
                 nip_fi: Some(NipFiAdmissionContext {
                     issuer: &issuer,
-                    iat_secs,
-                    iat_nanos,
-                    admission_secs: adm_secs,
-                    admission_nanos: adm_nanos,
+                    iat_secs: iat.0,
+                    iat_nanos: iat.1,
+                    admission_secs: adm.0,
+                    admission_nanos: adm.1,
                     admission_owner: recorded_owner,
                 }),
                 max_pending: 100,
@@ -725,82 +728,33 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
         }
     };
 
-    let s_exact = schedule_id();
-    let s_half = schedule_id();
-    let s_agent_c2 = schedule_id();
-    let s_other_iss = schedule_id();
-
-    // 1. owner send in c1 at iat = C.0 (must cancel)
-    assert_eq!(
-        store_fi(
-            f.community,
-            &owner,
-            &s_exact,
-            iss_a,
-            cutoff,
-            0,
-            now_secs,
-            now_nanos,
-            None
-        )
-        .await,
-        InstructionOutcome::Stored
-    );
-    // 2. owner send in c1 at iat = C + 0.5s (must survive)
-    assert_eq!(
-        store_fi(
+    let (s_exact, s_half, s_agent_c2, s_other_iss) =
+        (schedule_id(), schedule_id(), schedule_id(), schedule_id());
+    for (c, signer, id, iss, iat, rec_owner) in [
+        (f.community, &owner, &s_exact, &iss_a, (cutoff, 0), None),
+        (
             f.community,
             &owner,
             &s_half,
-            iss_a,
-            cutoff,
-            500_000_000,
-            now_secs,
-            now_nanos,
-            None
-        )
-        .await,
-        InstructionOutcome::Stored
-    );
-    // 3. agent send in c2 owned by `owner` at iat = C.0 (must cancel across communities)
-    assert_eq!(
-        store_fi(
-            c2,
-            &agent,
-            &s_agent_c2,
-            iss_a,
-            cutoff,
-            0,
-            now_secs,
-            now_nanos,
-            Some(owner.public_key().to_bytes())
-        )
-        .await,
-        InstructionOutcome::Stored
-    );
-    // 4. owner send in c1 under iss_b at iat = C.0 (must survive: other issuer)
-    assert_eq!(
-        store_fi(
-            f.community,
-            &owner,
-            &s_other_iss,
-            iss_b,
-            cutoff,
-            0,
-            now_secs,
-            now_nanos,
-            None
-        )
-        .await,
-        InstructionOutcome::Stored
-    );
+            &iss_a,
+            (cutoff, 500_000_000),
+            None,
+        ),
+        (c2, &agent, &s_agent_c2, &iss_a, (cutoff, 0), Some(owner_pk)),
+        (f.community, &owner, &s_other_iss, &iss_b, (cutoff, 0), None),
+    ] {
+        assert_eq!(
+            store_fi(c, signer, id, iss, iat, now, rec_owner).await,
+            InstructionOutcome::Stored
+        );
+    }
 
     // Record scoped disconnect on iss_a for `owner` with revoke_through = cutoff.
-    let until_secs = now_secs + 60;
-    let outcome =
+    let until_secs = now.0 + 60;
+    assert_eq!(
         f.db.record_nip_fi_disconnect_and_cancel(
-            iss_a,
-            &owner.public_key().to_bytes(),
+            &iss_a,
+            &owner_pk,
             Some(cutoff),
             until_secs,
             0,
@@ -808,137 +762,84 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
             1, // per-issuer capacity = 1 to test independent bound below
         )
         .await
-        .expect("record disconnect");
-    assert_eq!(outcome, DisconnectRecordOutcome::Recorded { cancelled: 2 });
-
-    // Verify exact cancellation outcomes across both communities.
-    assert_eq!(
-        f.db.schedule_head(f.community, &owner.public_key().to_bytes(), &s_exact)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        ScheduleState::Cancelled
-    );
-    assert_eq!(
-        f.db.schedule_head(c2, &agent.public_key().to_bytes(), &s_agent_c2)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        ScheduleState::Cancelled
-    );
-    assert_eq!(
-        f.db.schedule_head(f.community, &owner.public_key().to_bytes(), &s_half)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        ScheduleState::Pending
-    );
-    assert_eq!(
-        f.db.schedule_head(f.community, &owner.public_key().to_bytes(), &s_other_iss)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        ScheduleState::Pending
+        .expect("record disconnect"),
+        DisconnectRecordOutcome::Recorded { cancelled: 2 }
     );
 
-    // Check 12 fencing:
-    // - Fenced admission (iat = C, adm <= recorded_at) -> Disconnected
+    assert_eq!(f.state(&owner, &s_exact).await, ScheduleState::Cancelled);
+    assert_eq!(
+        f.state_in(c2, &agent, &s_agent_c2).await,
+        ScheduleState::Cancelled
+    );
+    assert_eq!(f.state(&owner, &s_half).await, ScheduleState::Pending);
+    assert_eq!(f.state(&owner, &s_other_iss).await, ScheduleState::Pending);
+
+    // Check 12 fencing: fenced owner/agent rejected; unfenced iat or post-until admission accepted.
     assert_eq!(
         store_fi(
             f.community,
             &owner,
             &schedule_id(),
-            iss_a,
-            cutoff,
-            0,
-            now_secs,
-            now_nanos,
+            &iss_a,
+            (cutoff, 0),
+            now,
             None
         )
         .await,
         InstructionOutcome::Disconnected
     );
-    // - Agent of fenced owner (iat = C, adm <= recorded_at) -> Disconnected
     assert_eq!(
         store_fi(
             f.community,
             &agent,
             &schedule_id(),
-            iss_a,
-            cutoff,
-            0,
-            now_secs,
-            now_nanos,
-            Some(owner.public_key().to_bytes())
+            &iss_a,
+            (cutoff, 0),
+            now,
+            Some(owner_pk)
         )
         .await,
         InstructionOutcome::Disconnected
     );
-    // - Unfenced iat = C + 0.5s -> Stored
     assert_eq!(
         store_fi(
             f.community,
             &owner,
             &schedule_id(),
-            iss_a,
-            cutoff,
-            500_000_000,
-            now_secs,
-            now_nanos,
-            None
+            &iss_a,
+            (cutoff, 500_000_000),
+            now,
+            None,
         )
         .await,
         InstructionOutcome::Stored
     );
-    // - Admission strictly after max(recorded_at, until) -> Stored
     assert_eq!(
         store_fi(
             f.community,
             &owner,
             &schedule_id(),
-            iss_a,
-            cutoff,
-            0,
-            until_secs + 10,
-            0,
-            None
+            &iss_a,
+            (cutoff, 0),
+            (until_secs + 10, 0),
+            None,
         )
         .await,
         InstructionOutcome::Stored
     );
 
-    // Per-issuer capacity = 1: a second distinct target on iss_a hits AtCapacity,
-    // while iss_b still succeeds independently.
+    // Per-issuer capacity = 1: iss_a rejects a second target while iss_b succeeds independently.
+    let other_pk = other_user.public_key().to_bytes();
     assert_eq!(
-        f.db.record_nip_fi_disconnect_and_cancel(
-            iss_a,
-            &other_user.public_key().to_bytes(),
-            None,
-            until_secs,
-            0,
-            3600,
-            1,
-        )
-        .await
-        .expect("capacity check"),
+        f.db.record_nip_fi_disconnect_and_cancel(&iss_a, &other_pk, None, until_secs, 0, 3600, 1)
+            .await
+            .expect("capacity check"),
         DisconnectRecordOutcome::AtCapacity
     );
     assert_eq!(
-        f.db.record_nip_fi_disconnect_and_cancel(
-            iss_b,
-            &other_user.public_key().to_bytes(),
-            None,
-            until_secs,
-            0,
-            3600,
-            1,
-        )
-        .await
-        .expect("other issuer"),
+        f.db.record_nip_fi_disconnect_and_cancel(&iss_b, &other_pk, None, until_secs, 0, 3600, 1)
+            .await
+            .expect("other issuer"),
         DisconnectRecordOutcome::Recorded { cancelled: 0 }
     );
 }
@@ -983,7 +884,7 @@ async fn concurrent_disconnects_enforce_per_issuer_capacity_without_overshoot() 
     assert_eq!(stored, 2);
 }
 
-/// A fenced/quiescing community with more than one page (>100) of unpublished
+/// A fenced/quiescing community with more than one page of unpublished
 /// cancellations MUST NOT starve an active community's status publication, and
 /// retention MUST NOT delete a `cancelled` row whose status was never stored.
 #[tokio::test]
@@ -998,116 +899,52 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
     let author = Keys::generate();
     let author_bytes = author.public_key().to_bytes();
 
-    // Seed 105 cancelled rows with status_id IS NULL in f.community (older not_before).
-    for i in 0..105 {
+    let seed_cancelled = |community: CommunityId, not_before: i64, tag: [u8; 32]| {
+        let db = f.db.clone();
         let sched = schedule_id();
         let ev = instruction_event(&author, &sched, 1);
-        let ins = ScheduleInstruction {
-            event: &ev,
-            schedule_id: &sched,
-            generation: 1,
-            active: Some(ActiveSchedule {
-                not_before: T - 10_000 + i,
-                channel_tag: [7; 32],
-                owner: None,
-            }),
-            nip_fi: None,
-            max_pending: 200,
-        };
-        assert_eq!(
-            f.db.store_schedule_instruction(f.community, &ins, T - 20_000)
-                .await
-                .unwrap(),
-            InstructionOutcome::Stored
-        );
-    }
-    assert_eq!(
-        f.db.cancel_schedules(
-            f.community,
-            CancelTarget::Channel(&[7; 32]),
-            "channel_deleted",
-            T - 5000
-        )
-        .await
-        .unwrap(),
-        105
-    );
+        async move {
+            let ins = ScheduleInstruction {
+                event: &ev,
+                schedule_id: &sched,
+                generation: 1,
+                active: Some(ActiveSchedule {
+                    not_before,
+                    channel_tag: tag,
+                    owner: None,
+                }),
+                nip_fi: None,
+                max_pending: 100,
+            };
+            assert_eq!(
+                db.store_schedule_instruction(community, &ins, T - 6_000)
+                    .await
+                    .unwrap(),
+                InstructionOutcome::Stored
+            );
+            assert_eq!(
+                db.cancel_schedules(community, CancelTarget::Channel(&tag), "channel_deleted", T)
+                    .await
+                    .unwrap(),
+                1
+            );
+            sched
+        }
+    };
 
-    // Fence f.community for deletion (`quiescing`).
+    // Seed 6 older unpublished cancellations in f.community (> LIMIT 5 below), then fence it.
+    for i in 1..=6 {
+        seed_cancelled(f.community, i, [i as u8; 32]).await;
+    }
     sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
         .bind(f.community.as_uuid())
         .execute(f.db.pool())
         .await
         .expect("fence community");
 
-    // Seed 1 unpublished cancellation in the active community (newer than
-    // f.community's 105 rows so an unfiltered LIMIT 100 page would starve it,
-    // yet older than `T` so unrelated rows on a shared database cannot push it
-    // off the page).
-    let active_sched = schedule_id();
-    let active_ev = instruction_event(&author, &active_sched, 1);
-    let active_ins = ScheduleInstruction {
-        event: &active_ev,
-        schedule_id: &active_sched,
-        generation: 1,
-        active: Some(ActiveSchedule {
-            not_before: T - 5_000,
-            channel_tag: [8; 32],
-            owner: None,
-        }),
-        nip_fi: None,
-        max_pending: 100,
-    };
-    assert_eq!(
-        f.db.store_schedule_instruction(active, &active_ins, T - 6_000)
-            .await
-            .unwrap(),
-        InstructionOutcome::Stored
-    );
-    assert_eq!(
-        f.db.cancel_schedules(
-            active,
-            CancelTarget::Channel(&[8; 32]),
-            "channel_deleted",
-            T
-        )
-        .await
-        .unwrap(),
-        1
-    );
-
-    // Seed a published cancellation in `active` as a positive retention control.
-    let published_sched = schedule_id();
-    let published_ev = instruction_event(&author, &published_sched, 1);
-    let published_ins = ScheduleInstruction {
-        event: &published_ev,
-        schedule_id: &published_sched,
-        generation: 1,
-        active: Some(ActiveSchedule {
-            not_before: T - 4_000,
-            channel_tag: [9; 32],
-            owner: None,
-        }),
-        nip_fi: None,
-        max_pending: 100,
-    };
-    assert_eq!(
-        f.db.store_schedule_instruction(active, &published_ins, T - 6_000)
-            .await
-            .unwrap(),
-        InstructionOutcome::Stored
-    );
-    assert_eq!(
-        f.db.cancel_schedules(
-            active,
-            CancelTarget::Channel(&[9; 32]),
-            "channel_deleted",
-            T
-        )
-        .await
-        .unwrap(),
-        1
-    );
+    // Seed one unpublished and one published cancellation in `active` (older than `T`).
+    let active_sched = seed_cancelled(active, 10, [8; 32]).await;
+    let published_sched = seed_cancelled(active, 20, [9; 32]).await;
     let published_status = status_event(&Keys::generate(), &author, &published_sched);
     assert!(f
         .db
@@ -1115,9 +952,8 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         .await
         .expect("store cancellation status"));
 
-    // `schedules_awaiting_status(100)` MUST skip the fenced community and
-    // return the active community's unpublished cancellation immediately.
-    let awaiting = f.db.schedules_awaiting_status(100).await.expect("awaiting");
+    // `schedules_awaiting_status(5)` skips the 6 older fenced rows and returns `active_sched`.
+    let awaiting = f.db.schedules_awaiting_status(5).await.expect("awaiting");
     assert!(
         awaiting.iter().all(|row| row.community_id != f.community),
         "fenced community must not appear in schedules_awaiting_status"
@@ -1126,11 +962,10 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         awaiting
             .iter()
             .any(|row| row.community_id == active && row.schedule_id == active_sched),
-        "active community unpublished cancellation must not be starved by >PAGE fenced rows"
+        "active community unpublished cancellation must not be starved by >LIMIT fenced rows"
     );
 
-    // Retention past `status_retention` MUST delete the published cancellation
-    // while keeping the `cancelled` row whose `status_id IS NULL`.
+    // Retention expires the published cancellation while keeping the unpublished one.
     f.db.expire_schedules(T + 10_000_000, T + 10_000_000)
         .await
         .expect("expire");
@@ -1148,4 +983,13 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
             .is_none(),
         "published cancellation past status_retention must be expired"
     );
+
+    // Publish the surviving status (proves it remains publishable and leaves no
+    // lingering `status_id IS NULL` row on shared-DB reruns).
+    let active_status = status_event(&Keys::generate(), &author, &active_sched);
+    assert!(f
+        .db
+        .store_cancellation_status(active, &author_bytes, &active_sched, &active_status)
+        .await
+        .expect("publish surviving cancellation"));
 }
