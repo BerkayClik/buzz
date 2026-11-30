@@ -2130,7 +2130,16 @@ pub(crate) async fn persist_put_user(
         .collect();
     let (stored, results) = match state
         .db
-        .put_members_with_event(tenant.community(), channel_id, event, &puts, thread_meta)
+        .put_members_with_event(
+            tenant.community(),
+            channel_id,
+            buzz_db::channel_members::MemberPutCommand {
+                event,
+                targets: &puts,
+                thread_meta,
+                creation_policy_relay: Some(state.relay_keypair.public_key()),
+            },
+        )
         .await?
     {
         buzz_db::channel_members::MemberPutEventWrite::Applied { stored, results } => {
