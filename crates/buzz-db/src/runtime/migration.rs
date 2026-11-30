@@ -1057,7 +1057,9 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations.len(), 113);
+        assert_eq!(migrations[112].version, 113);
+        assert!(strip_sql_comments(migrations[112].sql.as_str()).contains("ADD COLUMN official"));
         assert_eq!(migrations[111].version, 112);
         assert!(strip_sql_comments(migrations[111].sql.as_str()).contains("ADD COLUMN grants"));
         assert_eq!(migrations[110].version, 111);
