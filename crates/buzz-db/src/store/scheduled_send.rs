@@ -288,6 +288,13 @@ async fn delete_schedule_event(
     .bind(kind as i32)
     .execute(tx.conn())
     .await?;
+    if kind == KIND_SCHEDULE_STATUS {
+        sqlx::query("DELETE FROM event_mentions WHERE community_id = $1 AND event_id = $2")
+            .bind(tx.community().as_uuid())
+            .bind(id)
+            .execute(tx.conn())
+            .await?;
+    }
     Ok(())
 }
 
@@ -325,6 +332,10 @@ async fn storage_clock_now_on(conn: &mut sqlx::PgConnection) -> Result<(i64, i32
 async fn insert_schedule_event(tx: &mut AdmittedTx, event: &Event) -> Result<()> {
     let (_, inserted) = crate::event::insert_event_in_transaction(tx, event, None).await?;
     if inserted {
+        // Status events (`kind:30361`) carry `["p", "<author>"]` and are read
+        // via `#p` (`INNER JOIN event_mentions`). Index mentions atomically
+        // inside the same transaction so `#p` queries always see them.
+        crate::insert_mentions_in_transaction(tx, event, None).await?;
         Ok(())
     } else {
         Err(DbError::InvalidData(

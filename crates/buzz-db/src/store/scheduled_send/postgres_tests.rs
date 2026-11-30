@@ -952,6 +952,22 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         .await
         .expect("store cancellation status"));
 
+    // A stored `kind:30361` status must be discoverable via `#p` (`event_mentions`
+    // join), the exact query shape NIP-SL complete reads issue.
+    let mut status_query = crate::EventQuery::for_community(active);
+    status_query.kinds = Some(vec![KIND_SCHEDULE_STATUS as i32]);
+    status_query.p_tag_hex = Some(author.public_key().to_hex());
+    let found_statuses =
+        f.db.query_events(&status_query)
+            .await
+            .expect("query status by #p");
+    assert!(
+        found_statuses
+            .iter()
+            .any(|se| se.event.id == published_status.id),
+        "stored kind:30361 status must be indexed in event_mentions for #p queries"
+    );
+
     // `schedules_awaiting_status(5)` skips the 6 older fenced rows and returns `active_sched`.
     let awaiting = f.db.schedules_awaiting_status(5).await.expect("awaiting");
     assert!(
@@ -982,6 +998,18 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
             .expect("published head")
             .is_none(),
         "published cancellation past status_retention must be expired"
+    );
+    let remaining_mentions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event_mentions WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(active.as_uuid())
+    .bind(published_status.id.as_bytes().as_slice())
+    .fetch_one(f.db.pool())
+    .await
+    .expect("count status mentions");
+    assert_eq!(
+        remaining_mentions, 0,
+        "expired kind:30361 status must remove its event_mentions index row"
     );
 
     // Publish the surviving status (proves it remains publishable and leaves no
