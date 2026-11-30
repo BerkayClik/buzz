@@ -276,9 +276,13 @@ pub(crate) fn verify_scheduled_message_owner(
     }
     let tag_json =
         serde_json::to_string(first_auth.as_slice()).map_err(|_| "malformed auth tag")?;
-    let tag_owner =
-        buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(&tag_json, &message.pubkey, not_before)
-            .map_err(|_| "auth tag invalid for scheduled time")?;
+    let tag_owner = buzz_sdk::nip_oa::verify_auth_tag_for_event(
+        &tag_json,
+        &message.pubkey,
+        u32::from(message.kind.as_u16()),
+        not_before,
+    )
+    .map_err(|_| "auth tag invalid for scheduled message")?;
     if stored_owner != Some(tag_owner) {
         return Err("auth tag owner does not match stored owner");
     }
@@ -505,16 +509,26 @@ pub(crate) async fn accept(
             })
         }
     };
-    let nip_fi = deferred
-        .and_then(|d| d.nip_fi.as_ref())
-        .map(|fi| NipFiAdmissionContext {
-            issuer: fi.issuer.as_str(),
-            iat_secs: fi.iat_secs,
-            iat_nanos: fi.iat_nanos,
-            admission_secs: fi.admission_secs,
-            admission_nanos: fi.admission_nanos,
-            admission_owner: fi.owner.or(stored_owner),
-        });
+    let nip_fi = match deferred.and_then(|d| d.nip_fi.as_ref()) {
+        Some(fi) => {
+            let Some((admission_secs, admission_nanos)) = fi.admission_time else {
+                // Fail closed: never compare pod-local wall clocks against
+                // Postgres `recorded_at` in NIP-FI §Deferred actions.
+                return Err(IngestError::Internal(
+                    "error: missing NIP-FI storage admission time".into(),
+                ));
+            };
+            Some(NipFiAdmissionContext {
+                issuer: fi.issuer.as_str(),
+                iat_secs: fi.iat_secs,
+                iat_nanos: fi.iat_nanos,
+                admission_secs,
+                admission_nanos,
+                admission_owner: fi.owner.or(stored_owner),
+            })
+        }
+        None => None,
+    };
     let outcome = state
         .db
         .store_schedule_instruction(
@@ -902,7 +916,42 @@ mod tests {
         .is_err());
         assert!(verify_scheduled_message_owner(&msg_wrong, None, None, T as u64).is_err());
 
-        // 4. Inner message `auth` tag naming stored owner and valid at T succeeds.
+        // 4. Inner message `auth` tag restricted to another kind (e.g. kind=22242 or kind=1)
+        // MUST be rejected on a kind:9 scheduled message, whereas kind=9 succeeds.
+        for wrong_kind in [
+            "kind=22242",
+            "kind=1",
+            &format!("kind=1&created_at<{}", T + 60),
+        ] {
+            let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), wrong_kind)
+                .expect("auth tag");
+            let fields: Vec<String> = serde_json::from_str(&tag).unwrap();
+            let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            let msg = event(&agent, 9, T, &[&["h", &channel], &refs], "hello");
+            assert!(
+                verify_scheduled_message_owner(&msg, Some(owner.public_key()), None, T as u64)
+                    .is_err(),
+                "expected inner kind:9 with {wrong_kind} to be rejected"
+            );
+        }
+        let kind9_tag = buzz_sdk::nip_oa::compute_auth_tag(
+            &owner,
+            &agent.public_key(),
+            &format!("kind=9&created_at<{}", T + 60),
+        )
+        .expect("auth tag");
+        let kind9_fields: Vec<String> = serde_json::from_str(&kind9_tag).unwrap();
+        let kind9_refs: Vec<&str> = kind9_fields.iter().map(String::as_str).collect();
+        let msg_kind9 = event(&agent, 9, T, &[&["h", &channel], &kind9_refs], "hello");
+        assert!(verify_scheduled_message_owner(
+            &msg_kind9,
+            Some(owner.public_key()),
+            None,
+            T as u64,
+        )
+        .is_ok());
+
+        // 5. Inner message `auth` tag naming stored owner and valid at T succeeds.
         let valid_fields: Vec<String> = serde_json::from_str(&valid_admitting).unwrap();
         let valid_refs: Vec<&str> = valid_fields.iter().map(String::as_str).collect();
         let msg_valid = event(&agent, 9, T, &[&["h", &channel], &valid_refs], "hello");

@@ -364,6 +364,34 @@ pub(super) async fn release(
         }
     }
 
+    // NIP-SL §Release: recheck community-level membership (`relay_members`) and
+    // `pubkey_allowlist` at release time so a removed/departed member or agent
+    // whose owner lost community membership cannot post to a private community.
+    if state.config.pubkey_allowlist_enabled {
+        let allowed = state
+            .db
+            .is_pubkey_allowed(community, &due.author)
+            .await
+            .map_err(later)?;
+        if !allowed {
+            return end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await;
+        }
+    }
+    if state.config.require_relay_membership {
+        let decision = crate::api::relay_members::check_relay_membership_authoritative(
+            state,
+            community,
+            &due.author,
+            None,
+            None,
+            due_owner_pk,
+        )
+        .await?;
+        if decision == crate::api::relay_members::MembershipDecision::Denied {
+            return end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await;
+        }
+    }
+
     // The author's message rate limit, as a live session meets it.
     let rates = &state.auth.config().rate_limits;
     let is_agent = due_owner.is_some()

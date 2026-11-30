@@ -412,7 +412,15 @@ pub(crate) async fn handle_connection(
         )
     });
     let pre_gate = if let Some(deadline) = pre_session_deadline {
-        crate::nip_fi_gate::SessionAdmissionGate::new(deadline, cancel.clone())
+        let adm_time = state.config.nip_fi.deferred_actions_enabled.then_some((
+            connection_time.timestamp(),
+            connection_time.timestamp_subsec_nanos() as i32,
+        ));
+        crate::nip_fi_gate::SessionAdmissionGate::new_with_admission_time(
+            deadline,
+            adm_time,
+            cancel.clone(),
+        )
     } else {
         crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
     };

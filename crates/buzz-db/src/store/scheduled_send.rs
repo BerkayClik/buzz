@@ -359,6 +359,23 @@ async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -
     Ok(())
 }
 
+/// Transaction-scoped advisory lock key for serializing per-issuer disconnect
+/// record capacity enforcement in `record_nip_fi_disconnect_and_cancel`.
+///
+/// Global lock order across all transactions (strictly acyclic):
+///   1. `nip_fi_issuer_lock_key(issuer)` (disconnect only)
+///   2. `nip_fi_lock_key(issuer, pubkey)` (sorted ascending when two pubkeys)
+///   3. community deletion lock via `AdmittedTx` (sorted ascending by community)
+fn nip_fi_issuer_lock_key(issuer: &str) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"buzz_nip_fi_deferred_issuer\0");
+    hasher.update(issuer.as_bytes());
+    let digest = hasher.finalize();
+    i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
 /// Transaction-scoped advisory lock key for serializing NIP-FI deferred-action
 /// acceptance against disconnect commands for `(issuer, pubkey)`.
 fn nip_fi_lock_key(issuer: &str, pubkey: &[u8; 32]) -> i64 {
@@ -469,14 +486,14 @@ async fn write_instruction(
     }
 
     // NIP-SL check 12 (applies to both active instructions and cancels):
-    // serialize against concurrent disconnect commands for the author and
-    // recorded owner, then refuse if any durable disconnect record fences
-    // the admitting session/request.
+    // caller (`store_schedule_instruction`) already took the sorted target
+    // advisory locks BEFORE community admission (matching the global lock
+    // order `issuer < target < community`). Refuse if any durable disconnect
+    // record fences the admitting session/request.
     if let Some(fi) = instruction.nip_fi {
         let owner = fi
             .admission_owner
             .or_else(|| instruction.active.and_then(|a| a.owner));
-        acquire_nip_fi_locks(tx.conn(), fi.issuer, &author, owner).await?;
         if is_admission_fenced(tx.conn(), fi, &author, owner).await? {
             return Ok(Some(InstructionOutcome::Disconnected));
         }
@@ -760,6 +777,7 @@ async fn expire_in_transaction(
     let removed = sqlx::query(
         "DELETE FROM scheduled_sends WHERE community_id = $1 AND ended_at <= $2 \
            AND (status_created_at IS NULL OR status_created_at <= $2) \
+           AND NOT (state = 'cancelled' AND status_id IS NULL) \
          RETURNING instruction_id, instruction_created_at, status_id, status_created_at",
     )
     .bind(community.as_uuid())
@@ -821,13 +839,30 @@ impl Db {
         instruction: &ScheduleInstruction<'_>,
         now: i64,
     ) -> Result<InstructionOutcome> {
+        let author = instruction.event.pubkey.to_bytes();
+        let deletion_store = crate::store::deletion::DeletionStore::new(self.pool.clone());
         for _ in 0..WRITE_ATTEMPTS {
-            let mut tx = crate::begin_community_event_write_transaction(
-                &self.pool,
-                community,
-                WriterOperation::EventWrite,
-            )
-            .await?;
+            let mut tx = if let Some(fi) = instruction.nip_fi {
+                // Global lock order: target advisory lock(s) BEFORE community
+                // admission lock, preventing any cycle with concurrent
+                // disconnect + queued exclusive community deletion.
+                let connection =
+                    crate::observability::acquire_writer(&self.pool, WriterOperation::EventWrite)
+                        .await?;
+                let mut raw_tx = sqlx::Transaction::begin(connection, None).await?;
+                let owner = fi
+                    .admission_owner
+                    .or_else(|| instruction.active.and_then(|a| a.owner));
+                acquire_nip_fi_locks(&mut raw_tx, fi.issuer, &author, owner).await?;
+                AdmittedTx::admit(raw_tx, &deletion_store, community).await?
+            } else {
+                crate::begin_community_event_write_transaction(
+                    &self.pool,
+                    community,
+                    WriterOperation::EventWrite,
+                )
+                .await?
+            };
             match write_instruction(&mut tx, instruction, now).await? {
                 Some(InstructionOutcome::Stored) => {
                     tx.commit().await?;
@@ -866,7 +901,8 @@ impl Db {
             "SELECT s.community_id, c.host, s.author, s.schedule_id, s.generation, \
                     s.not_before, s.instruction_id, s.owner \
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
-             WHERE s.state = 'pending' AND s.status_id IS NULL AND s.not_before <= $1 \
+             WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
+               AND s.state = 'pending' AND s.status_id IS NULL AND s.not_before <= $1 \
                AND (s.claimed_until IS NULL OR s.claimed_until <= $1) \
                AND (s.not_before, s.community_id, s.author, s.schedule_id) > ($2, $3, $4, $5) \
              ORDER BY s.not_before, s.community_id, s.author, s.schedule_id LIMIT $6",
@@ -1000,7 +1036,8 @@ impl Db {
         let rows = sqlx::query(
             "SELECT s.community_id, c.host, s.author, s.schedule_id, s.generation, s.reason \
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
-             WHERE s.state = 'cancelled' AND s.status_id IS NULL \
+             WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
+               AND s.state = 'cancelled' AND s.status_id IS NULL \
              ORDER BY s.not_before LIMIT $1",
         )
         .bind(limit)
@@ -1100,7 +1137,14 @@ impl Db {
             crate::observability::acquire_writer(&self.pool, WriterOperation::EventWrite).await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
 
-        // Serialize against deferred-action acceptances for `(issuer, target_pubkey)`.
+        // Global lock order: issuer capacity lock -> target lock -> community locks.
+        // Serializes per-issuer COUNT/INSERT capacity enforcement across concurrent
+        // disconnects for distinct targets while preventing lock cycles with
+        // acceptance + community deletion.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(nip_fi_issuer_lock_key(issuer))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(nip_fi_lock_key(issuer, target_pubkey))
             .execute(&mut *tx)
@@ -1294,7 +1338,7 @@ impl Db {
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
         let communities: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT community_id FROM scheduled_sends \
-             WHERE ended_at <= $1 \
+             WHERE (ended_at <= $1 AND NOT (state = 'cancelled' AND status_id IS NULL)) \
                 OR (ended_at <= $2 AND instruction_stored AND state IN ('failed', 'missed'))",
         )
         .bind(status_cutoff)

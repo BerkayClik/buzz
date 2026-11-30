@@ -927,6 +927,22 @@ async fn nip11_or_ws_handler(
         }
     };
 
+    // NIP-FI §Deferred actions: read the WebSocket admission's time from the
+    // durable storage clock NO LATER THAN the deny-set check (and root
+    // connection lifetime L at that same instant). [FI-TRACE-DEFERRED-ACTIONS]
+    let ws_admission_time: Option<(i64, i32)> =
+        if nip_fi_assertion.is_some() && state.config.nip_fi.deferred_actions_enabled {
+            match state.db.storage_clock_now().await {
+                Ok(t) => Some(t),
+                Err(_) => {
+                    return http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
+                        .into_response();
+                }
+            }
+        } else {
+            None
+        };
+
     // S4 deny-map early-bounce check: runs after assertion validation, before bind_community.
     //
     // This is an OPTIMIZATION (early HTTP bounce), not the correctness mechanism.
@@ -1067,25 +1083,28 @@ async fn nip11_or_ws_handler(
             // Capture the upgrade instant here — before the on_upgrade callback
             // fires — so the NIP-FI session partition is rooted at the HTTP
             // handshake, not the post-community-active-check instant.
-            // Under NIP-FI §Deferred actions, sample from the durable storage
-            // clock no later than the deny-set check so skew between processes
-            // cannot leave an admission unfenced.
+            // Under NIP-FI §Deferred actions, reuse the durable-storage instant
+            // sampled before the deny-set check (or sample now for the late h2
+            // / post-bind upgrade path, before handlers/auth.rs's deny check).
             // [FI-TRACE-LEASE-BOUND, FI-TRACE-DEFERRED-ACTIONS]
-            let connection_time =
-                if nip_fi_assertion.is_some() && state.config.nip_fi.deferred_actions_enabled {
-                    match state.db.storage_clock_now().await {
-                        Ok((secs, nanos)) => {
-                            chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos as u32)
-                                .unwrap_or_else(chrono::Utc::now)
-                        }
+            let connection_time = if nip_fi_assertion.is_some()
+                && state.config.nip_fi.deferred_actions_enabled
+            {
+                let (secs, nanos) = match ws_admission_time {
+                    Some(t) => t,
+                    None => match state.db.storage_clock_now().await {
+                        Ok(t) => t,
                         Err(_) => {
                             return http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
                                 .into_response();
                         }
-                    }
-                } else {
-                    chrono::Utc::now()
+                    },
                 };
+                chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos as u32)
+                    .unwrap_or_else(chrono::Utc::now)
+            } else {
+                chrono::Utc::now()
+            };
             let shadow = shadow_assertion.map(|(a, community)| {
                 crate::nip_fi_shadow_session::ShadowSession::start(
                     &state,

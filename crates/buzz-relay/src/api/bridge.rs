@@ -1551,7 +1551,10 @@ async fn submit_event_authed(
     } else {
         let deferred = crate::handlers::ingest::DeferredActionAdmission {
             nip_fi: caller.deferred_nip_fi.clone(),
-            nip_oa_auth_tag: auth_tag.map(str::to_owned),
+            nip_oa_auth_tag: token_owner
+                .is_none()
+                .then(|| auth_tag.map(str::to_owned))
+                .flatten(),
             admitted_owner: token_owner.map(|pk| pk.to_bytes()).or_else(|| {
                 auth_tag.and_then(|tag| {
                     super::relay_members::extract_nip_oa_owner(

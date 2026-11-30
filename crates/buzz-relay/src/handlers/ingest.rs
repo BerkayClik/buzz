@@ -2484,20 +2484,6 @@ pub(crate) async fn enforce_write_restriction(
     write_restriction_denial(kind, &restriction, Utc::now()).map_or(Ok(()), Err)
 }
 
-/// Ingest a signed Nostr event through the full validation pipeline.
-///
-/// Shared by WebSocket and HTTP transports. The caller constructs [`IngestAuth`]
-/// from their transport-specific auth mechanism and maps the result to their
-/// transport-specific response format.
-///
-/// Builds a [`crate::conformance::EmitGuard`] around the actual ingest
-/// logic so the trace seam has fail-closed coverage: any exit path that
-/// doesn't emit a Write*/SanitizedError action will be caught by the
-/// guard's Drop → `ImplBug` → CoverageBreach. The wrapper also maps
-/// `IngestError` → SanitizedError in one place, sparing every individual
-/// `return Err(...)` from having to emit explicitly. See
-/// `crates/buzz-relay/src/conformance/mod.rs` and
-/// `docs/spec/MultiTenantRelay.tla`.
 /// Admission metadata carried from the WS session or HTTP request into NIP-SL
 /// deferred-action acceptance (NIP-SL §Acceptance checks, NIP-FI §Deferred actions).
 #[derive(Clone, Debug, Default)]
@@ -2520,8 +2506,9 @@ pub(crate) struct DeferredNipFi {
     pub issuer: String,
     pub iat_secs: i64,
     pub iat_nanos: i32,
-    pub admission_secs: i64,
-    pub admission_nanos: i32,
+    /// Durable-storage admission instant `(secs, nanos)`. `None` fails closed
+    /// on deferred-action acceptance (no pod-local `Utc::now()` fallback).
+    pub admission_time: Option<(i64, i32)>,
     pub owner: Option<[u8; 32]>,
 }
 
@@ -2531,23 +2518,30 @@ impl DeferredNipFi {
         admission_time: Option<(i64, i32)>,
     ) -> Self {
         let iat = assertion.issued_at();
-        let (admission_secs, admission_nanos) = admission_time.unwrap_or_else(|| {
-            let now = chrono::Utc::now();
-            (now.timestamp(), now.timestamp_subsec_nanos() as i32)
-        });
         Self {
             issuer: assertion.identity().issuer().to_string(),
             iat_secs: iat.timestamp(),
             iat_nanos: iat.timestamp_subsec_nanos() as i32,
-            admission_secs,
-            admission_nanos,
+            admission_time,
             owner: assertion.owner().map(|pk| pk.to_bytes()),
         }
     }
 }
 
-/// Shared event ingestion pipeline for both WebSocket (`EVENT`) and HTTP
-/// (`POST /events`) handlers.
+/// Ingest a signed Nostr event through the full validation pipeline.
+///
+/// Shared by WebSocket and HTTP transports. The caller constructs [`IngestAuth`]
+/// from their transport-specific auth mechanism and maps the result to their
+/// transport-specific response format.
+///
+/// Builds a [`crate::conformance::EmitGuard`] around the actual ingest
+/// logic so the trace seam has fail-closed coverage: any exit path that
+/// doesn't emit a Write*/SanitizedError action will be caught by the
+/// guard's Drop → `ImplBug` → CoverageBreach. The wrapper also maps
+/// `IngestError` → SanitizedError in one place, sparing every individual
+/// `return Err(...)` from having to emit explicitly. See
+/// `crates/buzz-relay/src/conformance/mod.rs` and
+/// `docs/spec/MultiTenantRelay.tla`.
 pub async fn ingest_event(
     state: &Arc<AppState>,
     tenant: &TenantContext,
@@ -2581,7 +2575,7 @@ pub(crate) async fn ingest_event_with_deferred_admission(
         "ingest_event_exited_without_trace",
     );
 
-    let result = ingest_event_in_mode(
+    let result = Box::pin(ingest_event_in_mode(
         state,
         &tracer,
         tenant,
@@ -2589,7 +2583,7 @@ pub(crate) async fn ingest_event_with_deferred_admission(
         auth,
         IngestMode::Live,
         deferred.as_ref(),
-    )
+    ))
     .await;
 
     // Fleet-wide stored counter: kind + author_type only, no community tag
@@ -2765,7 +2759,7 @@ pub(crate) async fn validate_event_imeta(
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 async fn ingest_event_inner(
     state: &Arc<AppState>,
     tracer: &Arc<dyn buzz_conformance::Tracer>,
@@ -2915,10 +2909,15 @@ async fn ingest_event_in_mode(
     }
 
     const MAX_EVENT_CONTENT_BYTES: usize = 256 * 1024; // 256 KB
-    if event.content.len() > MAX_EVENT_CONTENT_BYTES {
+    let max_content_bytes = if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
+        super::scheduled_send::Limits::RECOMMENDED.max_content_len
+    } else {
+        MAX_EVENT_CONTENT_BYTES
+    };
+    if event.content.len() > max_content_bytes {
         return Err(IngestError::Rejected(format!(
             "invalid: content exceeds maximum size of {} bytes (got {})",
-            MAX_EVENT_CONTENT_BYTES,
+            max_content_bytes,
             event.content.len()
         )));
     }
@@ -2962,7 +2961,16 @@ async fn ingest_event_in_mode(
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
     enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
 
-    super::media_access::validate_media_references(tenant, state, &event).await?;
+    // Check-only scheduled validation and outer schedule instructions must not
+    // record media publications (a refused or cancelled send would otherwise
+    // consume uploader preview access before any message is actually persisted).
+    if matches!(mode, IngestMode::ScheduledCheck)
+        || kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+    {
+        super::media_access::check_media_references_readonly(tenant, state, &event).await?;
+    } else {
+        super::media_access::validate_media_references(tenant, state, &event).await?;
+    }
 
     // Command kinds are routed AFTER signature verification, timestamp check,
     // pubkey/auth match, and scope validation — never before.
@@ -3669,9 +3677,10 @@ async fn ingest_event_in_mode(
     }
 
     if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
-        let stored =
-            super::scheduled_send::accept(tenant, state, tracer, &event, &auth, deferred, now)
-                .await?;
+        let stored = Box::pin(super::scheduled_send::accept(
+            tenant, state, tracer, &event, &auth, deferred, now,
+        ))
+        .await?;
         emit(
             tracer,
             TraceAction::WriteInsertGlobal {

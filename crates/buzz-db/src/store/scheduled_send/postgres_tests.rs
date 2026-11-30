@@ -938,3 +938,156 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
         DisconnectRecordOutcome::Recorded { cancelled: 0 }
     );
 }
+
+/// Concurrent disconnects for distinct target pubkeys sharing one issuer MUST
+/// never overshoot `max_records_per_issuer` (serialized by the issuer lock).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn concurrent_disconnects_enforce_per_issuer_capacity_without_overshoot() {
+    let f = fixture().await;
+    let issuer = format!("https://cap-{}.example", Uuid::new_v4().simple());
+    let (now_secs, _) = f.db.storage_clock_now().await.expect("storage clock");
+    let until_secs = now_secs + 120;
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let db = f.db.clone();
+        let iss = issuer.clone();
+        let pk = Keys::generate().public_key().to_bytes();
+        handles.push(tokio::spawn(async move {
+            db.record_nip_fi_disconnect_and_cancel(&iss, &pk, None, until_secs, 0, 3600, 2)
+                .await
+                .expect("record disconnect")
+        }));
+    }
+    let mut recorded = 0usize;
+    let mut at_capacity = 0usize;
+    for h in handles {
+        match h.await.expect("join") {
+            DisconnectRecordOutcome::Recorded { .. } => recorded += 1,
+            DisconnectRecordOutcome::AtCapacity => at_capacity += 1,
+        }
+    }
+    assert_eq!(recorded, 2, "exactly 2 concurrent disconnects must commit");
+    assert_eq!(at_capacity, 4, "remaining 4 must hit AtCapacity");
+    let stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
+            .bind(&issuer)
+            .fetch_one(f.db.pool())
+            .await
+            .expect("count disconnects");
+    assert_eq!(stored, 2);
+}
+
+/// A fenced/quiescing community with more than one page (>100) of unpublished
+/// cancellations MUST NOT starve an active community's status publication, and
+/// retention MUST NOT delete a `cancelled` row whose status was never stored.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublished_cancellations() {
+    let f = fixture().await;
+    let active =
+        f.db.ensure_configured_community(&format!("sched-act-{}.test", Uuid::new_v4().simple()))
+            .await
+            .expect("active community")
+            .id;
+    let author = Keys::generate();
+    let author_bytes = author.public_key().to_bytes();
+
+    // Seed 105 cancelled rows with status_id IS NULL in f.community (older not_before).
+    for i in 0..105 {
+        let sched = schedule_id();
+        let ev = instruction_event(&author, &sched, 1);
+        let ins = ScheduleInstruction {
+            event: &ev,
+            schedule_id: &sched,
+            generation: 1,
+            active: Some(ActiveSchedule {
+                not_before: T - 10_000 + i,
+                channel_tag: [7; 32],
+                owner: None,
+            }),
+            nip_fi: None,
+            max_pending: 200,
+        };
+        assert_eq!(
+            f.db.store_schedule_instruction(f.community, &ins, T - 20_000)
+                .await
+                .unwrap(),
+            InstructionOutcome::Stored
+        );
+    }
+    assert_eq!(
+        f.db.cancel_schedules(
+            f.community,
+            CancelTarget::Channel(&[7; 32]),
+            "channel_deleted",
+            T - 5000
+        )
+        .await
+        .unwrap(),
+        105
+    );
+
+    // Fence f.community for deletion (`quiescing`).
+    sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
+        .bind(f.community.as_uuid())
+        .execute(f.db.pool())
+        .await
+        .expect("fence community");
+
+    // Seed 1 unpublished cancellation in the active community (newer not_before).
+    let active_sched = schedule_id();
+    let active_ev = instruction_event(&author, &active_sched, 1);
+    let active_ins = ScheduleInstruction {
+        event: &active_ev,
+        schedule_id: &active_sched,
+        generation: 1,
+        active: Some(ActiveSchedule {
+            not_before: T + 500,
+            channel_tag: [8; 32],
+            owner: None,
+        }),
+        nip_fi: None,
+        max_pending: 100,
+    };
+    assert_eq!(
+        f.db.store_schedule_instruction(active, &active_ins, T)
+            .await
+            .unwrap(),
+        InstructionOutcome::Stored
+    );
+    assert_eq!(
+        f.db.cancel_schedules(
+            active,
+            CancelTarget::Channel(&[8; 32]),
+            "channel_deleted",
+            T
+        )
+        .await
+        .unwrap(),
+        1
+    );
+
+    // `schedules_awaiting_status(100)` MUST skip the fenced community and
+    // return the active community's unpublished cancellation immediately.
+    let awaiting = f.db.schedules_awaiting_status(100).await.expect("awaiting");
+    assert_eq!(awaiting.len(), 1);
+    assert_eq!(awaiting[0].community_id, active);
+    assert_eq!(awaiting[0].schedule_id, active_sched);
+
+    // Retention past `status_retention` MUST NOT delete a `cancelled` row
+    // whose `status_id IS NULL`.
+    let expired =
+        f.db.expire_schedules(T + 10_000_000, T + 10_000_000)
+            .await
+            .expect("expire");
+    assert_eq!(expired, 0);
+    assert!(
+        f.db.schedule_head(active, &author_bytes, &active_sched)
+            .await
+            .expect("head")
+            .is_some(),
+        "unpublished cancellation must survive retention until its status is stored"
+    );
+}

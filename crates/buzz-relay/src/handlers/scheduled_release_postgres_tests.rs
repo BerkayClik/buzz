@@ -529,3 +529,110 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
         [first.id.to_hex()]
     );
 }
+
+/// NIP-SL §Release: removing a direct member or an agent's stored owner from
+/// `relay_members`, or removing an author from `pubkey_allowlist`, ends the
+/// pending send as `failed/not_permitted` at release time instead of posting.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() {
+    let mut b = bench().await;
+    b.switches.set(RELEASING_FLAG, true);
+    let community = b.f.tenant.community();
+
+    // Case 1: direct member removed from `relay_members` before release.
+    {
+        let mut config = (*b.f.state.config).clone();
+        config.require_relay_membership = true;
+        Arc::get_mut(&mut b.f.state).expect("unique").config = Arc::new(config);
+    }
+    let author_hex = b.author.public_key().to_hex();
+    let relay_keys = b.f.state.relay_keypair.clone();
+    let _ =
+        b.f.state
+            .db
+            .add_relay_member(community, &author_hex, "member", None, &relay_keys)
+            .await
+            .expect("add relay member");
+    let due = b.now + 3600;
+    let msg1 = note(&b, b.channel, due, "direct member revoked", &[]);
+    let addr1 = schedule(&b, &msg1).await;
+    let _ =
+        b.f.state
+            .db
+            .remove_relay_member(community, &author_hex, &relay_keys)
+            .await
+            .expect("remove relay member");
+    pass(&b.f.state, due).await;
+    assert_eq!(
+        outcome(&b, &addr1).await,
+        Some("failed:not_permitted".to_string())
+    );
+    assert!(stored(&b, &[&msg1]).await.is_empty());
+
+    // Case 2: agent whose stored owner is removed from `relay_members` before release.
+    let owner = Keys::generate();
+    let owner_hex = owner.public_key().to_hex();
+    let agent = b.author.public_key().to_bytes();
+    b.f.state
+        .db
+        .ensure_user(community, owner.public_key().as_bytes())
+        .await
+        .expect("ensure owner");
+    b.f.state
+        .db
+        .ensure_user(community, &agent)
+        .await
+        .expect("ensure agent");
+    b.f.state
+        .db
+        .set_agent_owner(community, &agent, &owner.public_key().to_bytes())
+        .await
+        .expect("link owner");
+    let _ =
+        b.f.state
+            .db
+            .add_relay_member(community, &owner_hex, "member", None, &relay_keys)
+            .await
+            .expect("add owner relay member");
+    let msg2 = note(&b, b.channel, due + 60, "owner removed from relay", &[]);
+    let addr2 = schedule(&b, &msg2).await;
+    let _ =
+        b.f.state
+            .db
+            .remove_relay_member(community, &owner_hex, &relay_keys)
+            .await
+            .expect("remove owner relay member");
+    pass(&b.f.state, due + 60).await;
+    assert_eq!(
+        outcome(&b, &addr2).await,
+        Some("failed:not_permitted".to_string())
+    );
+    assert!(stored(&b, &[&msg2]).await.is_empty());
+
+    // Case 3: author removed from `pubkey_allowlist` before release.
+    {
+        let mut config = (*b.f.state.config).clone();
+        config.require_relay_membership = false;
+        config.pubkey_allowlist_enabled = true;
+        Arc::get_mut(&mut b.f.state).expect("unique").config = Arc::new(config);
+    }
+    b.f.state
+        .db
+        .add_to_allowlist(community, &agent, &agent, None)
+        .await
+        .expect("allowlist author");
+    let msg3 = note(&b, b.channel, due + 120, "removed from allowlist", &[]);
+    let addr3 = schedule(&b, &msg3).await;
+    b.f.state
+        .db
+        .remove_from_allowlist(community, &agent)
+        .await
+        .expect("remove allowlist author");
+    pass(&b.f.state, due + 120).await;
+    assert_eq!(
+        outcome(&b, &addr3).await,
+        Some("failed:not_permitted".to_string())
+    );
+    assert!(stored(&b, &[&msg3]).await.is_empty());
+}

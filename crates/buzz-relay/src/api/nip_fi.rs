@@ -137,10 +137,11 @@ pub async fn disconnect(
             // NIP-FI §Deferred actions: after step 7 succeeds, commit the
             // durable disconnect record and cancel all fenced pending deferred
             // actions across all communities BEFORE closing any connection or
-            // answering 200. On failure or capacity, reject 503 and close no
+            // answering 200. Runs in both Enforce and Shadow modes (Shadow can
+            // enforce selected communities) whenever deferred actions are
+            // enabled. On failure or capacity, reject 503 and close no
             // sessions. [FI-TRACE-DEFERRED-ACTIONS]
-            if state.config.nip_fi.deferred_actions_enabled
-                && !state.config.nip_fi.mode.observes_only()
+            if state.config.nip_fi.deferred_actions_enabled && state.config.nip_fi.mode.evaluates()
             {
                 let revoke_through = match cmd.scope {
                     buzz_auth::DenyScope::WholeKey => None,
@@ -1214,10 +1215,11 @@ mod route_integration_tests {
 
     async fn build_test_app_state(
         capacity: usize,
-        config: crate::config::Config,
+        mut config: crate::config::Config,
     ) -> crate::state::AppState {
         // Build a minimal AppState with NIP-FI S4 components wired.
         // Uses lazy/invalid DB+Redis — only nip_fi fields and conn_manager matter.
+        config.nip_fi.deferred_actions_enabled = false;
         use crate::state::AppState;
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
@@ -6983,6 +6985,194 @@ return 'claimed'
                  restart; denial restored on every pod {restored:?} after restart"
             );
             assert!(first_admitted < restored);
+        }
+
+        /// HTTP `POST /api/nip-fi/disconnect` with `deferred_actions_enabled = true`:
+        /// (1) returns `200 {"disconnected": true}`, commits the `nip_fi_disconnects`
+        /// row, cancels pending sends across two communities (author + owned agent),
+        /// and closes the live session;
+        /// (2) when per-issuer disconnect capacity is reached, returns exact `503`
+        /// `"disconnect not recorded\n"` while leaving the target's live session open
+        /// and its pending send uncancelled.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn deferred_disconnect_route_commits_cancels_across_communities_and_fails_closed_at_capacity(
+        ) {
+            use buzz_db::scheduled_send::{
+                ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, ScheduleInstruction,
+                ScheduleState,
+            };
+            use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+
+            let mut config = crate::config::Config::for_test();
+            config.database_url = crate::test_support::database_url();
+            config.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+            config.nip_fi.max_connection_lifetime_secs = 3600;
+            let mut state = super::build_test_app_state(100, config).await;
+            {
+                let mut cfg = (*state.config).clone();
+                cfg.nip_fi.deferred_actions_enabled = true;
+                cfg.nip_fi.deferred_disconnect_capacity_per_issuer = 1;
+                state.config = Arc::new(cfg);
+            }
+            let db = state.db.clone();
+            let state = Arc::new(state);
+
+            let c1 = db
+                .ensure_configured_community(&format!(
+                    "fi-disc-c1-{}.test",
+                    uuid::Uuid::new_v4().simple()
+                ))
+                .await
+                .expect("c1")
+                .id;
+            let c2 = db
+                .ensure_configured_community(&format!(
+                    "fi-disc-c2-{}.test",
+                    uuid::Uuid::new_v4().simple()
+                ))
+                .await
+                .expect("c2")
+                .id;
+
+            let target = Keys::generate();
+            let agent = Keys::generate();
+            let second_target = Keys::generate();
+            let (now_secs, now_nanos) = db.storage_clock_now().await.expect("clock");
+            let due = now_secs + 3600;
+
+            let seed =
+                |community: buzz_core::CommunityId, signer: &Keys, owner: Option<[u8; 32]>| {
+                    let db = db.clone();
+                    let sched = uuid::Uuid::new_v4().simple().to_string();
+                    let ev = EventBuilder::new(Kind::Custom(30360), "{}")
+                        .tags([
+                            Tag::parse(["d", &sched]).unwrap(),
+                            Tag::parse(["not_before", &due.to_string()]).unwrap(),
+                            Tag::parse(["generation", "1"]).unwrap(),
+                        ])
+                        .custom_created_at(Timestamp::from(now_secs as u64))
+                        .sign_with_keys(signer)
+                        .expect("sign");
+                    async move {
+                        let ins = ScheduleInstruction {
+                            event: &ev,
+                            schedule_id: &sched,
+                            generation: 1,
+                            active: Some(ActiveSchedule {
+                                not_before: due,
+                                channel_tag: [1; 32],
+                                owner,
+                            }),
+                            nip_fi: Some(NipFiAdmissionContext {
+                                issuer: TEST_ISS,
+                                iat_secs: now_secs,
+                                iat_nanos: 0,
+                                admission_secs: now_secs,
+                                admission_nanos: now_nanos,
+                                admission_owner: owner,
+                            }),
+                            max_pending: 100,
+                        };
+                        assert_eq!(
+                            db.store_schedule_instruction(community, &ins, now_secs)
+                                .await
+                                .unwrap(),
+                            InstructionOutcome::Stored
+                        );
+                        sched
+                    }
+                };
+
+            let s1 = seed(c1, &target, None).await;
+            let s2 = seed(c2, &agent, Some(target.public_key().to_bytes())).await;
+            let s3 = seed(c1, &second_target, None).await;
+
+            let register_session = |pk: &Keys| {
+                let conn_id = uuid::Uuid::new_v4();
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let (tx, _rx) = tokio::sync::mpsc::channel(4);
+                let (ctrl, _ctrl_rx) = tokio::sync::mpsc::channel(4);
+                let (term, _term_rx) = tokio::sync::mpsc::channel(4);
+                state.conn_manager.register(
+                    conn_id,
+                    tx,
+                    ctrl,
+                    term,
+                    None,
+                    cancel.clone(),
+                    c1,
+                    Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                    Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+                    10,
+                    crate::state::CommunityConnectionControl::new(cancel.clone()),
+                );
+                state.conn_manager.set_authenticated_identity(
+                    conn_id,
+                    pk.public_key().to_bytes().to_vec(),
+                    Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
+                );
+                cancel
+            };
+            let cancel1 = register_session(&target);
+            let cancel2 = register_session(&second_target);
+
+            let send_disconnect =
+                |state: Arc<crate::state::AppState>, token: String, hex: String| async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::HeaderName::from_static("nostr-federated-identity"),
+                        format!("Bearer {token}").parse().unwrap(),
+                    );
+                    let body = axum::body::Bytes::from(format!("{{\"pubkey\":\"{hex}\"}}"));
+                    super::super::disconnect(State(state), headers, body).await
+                };
+
+            // (1) First disconnect succeeds: 200, cancels s1 & s2 across c1 & c2, closes conn1.
+            let target_hex = target.public_key().to_hex();
+            let token1 = super::mint_token(&target_hex, 120, serde_json::json!({}));
+            let resp1 = send_disconnect(Arc::clone(&state), token1, target_hex).await;
+            assert_eq!(resp1.status(), StatusCode::OK);
+            let body1 = axum::body::to_bytes(resp1.into_body(), 1024).await.unwrap();
+            assert_eq!(&body1[..], b"{\"disconnected\": true}");
+            assert!(cancel1.is_cancelled(), "target live session must be closed");
+            assert_eq!(
+                db.schedule_head(c1, &target.public_key().to_bytes(), &s1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ScheduleState::Cancelled
+            );
+            assert_eq!(
+                db.schedule_head(c2, &agent.public_key().to_bytes(), &s2)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ScheduleState::Cancelled
+            );
+
+            // (2) Second disconnect hits per-issuer capacity 1: 503 "disconnect not recorded\n",
+            // leaves conn2 OPEN and s3 PENDING.
+            let second_hex = second_target.public_key().to_hex();
+            let token2 = super::mint_token(&second_hex, 120, serde_json::json!({}));
+            let resp2 = send_disconnect(Arc::clone(&state), token2, second_hex).await;
+            assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body2 = axum::body::to_bytes(resp2.into_body(), 1024).await.unwrap();
+            assert_eq!(&body2[..], b"disconnect not recorded\n");
+            assert!(
+                !cancel2.is_cancelled(),
+                "503 AtCapacity must NOT close live sessions"
+            );
+            assert_eq!(
+                db.schedule_head(c1, &second_target.public_key().to_bytes(), &s3)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ScheduleState::Pending
+            );
         }
     }
 }
