@@ -93,7 +93,7 @@ pub(crate) struct SessionAdmissionGate {
     pub deadline: Option<DateTime<Utc>>,
     /// Durable storage clock instant `(secs, nanos)` sampled no later than the
     /// NIP-FI deny-set check for this connection (NIP-FI §Deferred actions).
-    admission_time: Option<(i64, i32)>,
+    pub(crate) admission_time: Option<(i64, i32)>,
     /// NIP-OA `auth` tag JSON that proved the agent's owner at NIP-42 AUTH, if any.
     nip_oa_auth_tag: std::sync::Mutex<Option<String>>,
     phase: Arc<RwLock<SessionPhase>>,
@@ -131,12 +131,6 @@ impl SessionAdmissionGate {
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,
         })
-    }
-
-    /// The durable-storage admission time `(secs, nanos)` sampled for this
-    /// connection under NIP-FI §Deferred actions, if any.
-    pub(crate) fn admission_time(&self) -> Option<(i64, i32)> {
-        self.admission_time
     }
 
     /// Record the NIP-OA `auth` tag JSON that proved the agent's owner at

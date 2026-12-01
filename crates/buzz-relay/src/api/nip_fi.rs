@@ -71,6 +71,9 @@ pub struct DisconnectRequest {
 
 // ── Handler ───────────────────────────────────────────────────────────────────
 
+/// Per-issuer cap on durable NIP-FI deferred-action disconnect records.
+const DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER: i64 = 50_000;
+
 /// `POST /api/nip-fi/disconnect`
 ///
 /// Executes `VerifyCommandJwt`, inserts the deny entry, and closes all live
@@ -90,6 +93,21 @@ pub async fn disconnect(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
+) -> Response<Body> {
+    disconnect_with_capacity(
+        state,
+        headers,
+        body,
+        DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER,
+    )
+    .await
+}
+
+async fn disconnect_with_capacity(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    deferred_disconnect_capacity: i64,
 ) -> Response<Body> {
     // ── Extract the command JWT from the header ────────────────────────────
     // Absent → 401 with `WWW-Authenticate: Nostr`; any other malformation
@@ -156,7 +174,7 @@ pub async fn disconnect(
                         cmd.until.timestamp(),
                         cmd.until.timestamp_subsec_nanos() as i32,
                         state.config.nip_fi.max_connection_lifetime_secs as i64,
-                        state.config.nip_fi.deferred_disconnect_capacity(),
+                        deferred_disconnect_capacity,
                     )
                     .await
                 {
@@ -2305,7 +2323,6 @@ pub(crate) mod route_integration_tests {
             max_connection_lifetime_secs: 3600,
             communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
             deferred_actions_enabled: false,
-            deferred_disconnect_capacity_per_issuer: 0,
         };
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
@@ -5191,7 +5208,6 @@ pub(crate) mod route_integration_tests {
                 max_connection_lifetime_secs: 3600,
                 communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
                 deferred_actions_enabled: false,
-                deferred_disconnect_capacity_per_issuer: 0,
             };
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());
@@ -7002,7 +7018,6 @@ return 'claimed'
         ) {
             use buzz_db::scheduled_send::{
                 ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, ScheduleInstruction,
-                ScheduleState,
             };
             use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -7021,7 +7036,6 @@ return 'claimed'
                 {
                     let mut cfg = (*state.config).clone();
                     cfg.nip_fi.deferred_actions_enabled = true;
-                    cfg.nip_fi.deferred_disconnect_capacity_per_issuer = 1;
                     state.config = Arc::new(cfg);
                 }
                 let db = state.db.clone();
@@ -7071,7 +7085,7 @@ return 'claimed'
                                 generation: 1,
                                 active: Some(ActiveSchedule {
                                     not_before: due,
-                                    channel_tag: [1; 32],
+                                    channel_id: uuid::Uuid::nil(),
                                     owner,
                                 }),
                                 nip_fi: Some(NipFiAdmissionContext {
@@ -7135,7 +7149,7 @@ return 'claimed'
                             format!("Bearer {token}").parse().unwrap(),
                         );
                         let body = axum::body::Bytes::from(format!("{{\"pubkey\":\"{hex}\"}}"));
-                        super::super::disconnect(State(state), headers, body).await
+                        super::super::disconnect_with_capacity(state, headers, body, 1).await
                     };
 
                 // (1) First disconnect succeeds: 200, cancels s1 & s2 across c1 & c2, closes conn1.
@@ -7157,7 +7171,7 @@ return 'claimed'
                         .unwrap()
                         .unwrap()
                         .state,
-                    ScheduleState::Cancelled
+                    "cancelled"
                 );
                 assert_eq!(
                     db.schedule_head(c2, &agent.public_key().to_bytes(), &s2)
@@ -7165,7 +7179,7 @@ return 'claimed'
                         .unwrap()
                         .unwrap()
                         .state,
-                    ScheduleState::Cancelled
+                    "cancelled"
                 );
 
                 // (2) Second disconnect hits per-issuer capacity 1: 503 "disconnect not recorded\n",
@@ -7191,7 +7205,7 @@ return 'claimed'
                         .unwrap()
                         .unwrap()
                         .state,
-                    ScheduleState::Pending
+                    "pending"
                 );
             }
         }

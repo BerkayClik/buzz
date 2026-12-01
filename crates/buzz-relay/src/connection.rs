@@ -365,6 +365,26 @@ pub(crate) fn compute_session_deadline(
     }
 }
 
+fn build_nip_fi_gate(
+    state: &AppState,
+    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    connection_time: chrono::DateTime<chrono::Utc>,
+    cancel: &CancellationToken,
+) -> Arc<crate::nip_fi_gate::SessionAdmissionGate> {
+    let Some(deadline) = deadline else {
+        return crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone());
+    };
+    let adm_time = state.config.nip_fi.deferred_actions_enabled.then_some((
+        connection_time.timestamp(),
+        connection_time.timestamp_subsec_nanos() as i32,
+    ));
+    crate::nip_fi_gate::SessionAdmissionGate::new_with_admission_time(
+        deadline,
+        adm_time,
+        cancel.clone(),
+    )
+}
+
 /// Acquires a connection semaphore permit, sends the NIP-42 AUTH challenge,
 /// then drives the send, heartbeat, and receive loops until the connection closes.
 #[allow(clippy::too_many_arguments)]
@@ -411,19 +431,7 @@ pub(crate) async fn handle_connection(
             state.config.nip_fi.max_connection_lifetime(),
         )
     });
-    let pre_gate = if let Some(deadline) = pre_session_deadline {
-        let adm_time = state.config.nip_fi.deferred_actions_enabled.then_some((
-            connection_time.timestamp(),
-            connection_time.timestamp_subsec_nanos() as i32,
-        ));
-        crate::nip_fi_gate::SessionAdmissionGate::new_with_admission_time(
-            deadline,
-            adm_time,
-            cancel.clone(),
-        )
-    } else {
-        crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
-    };
+    let pre_gate = build_nip_fi_gate(&state, pre_session_deadline, connection_time, &cancel);
     let (pre_terminal_ctrl_tx, pre_terminal_ctrl_rx) = mpsc::channel::<WsMessage>(1);
     let control = CommunityConnectionControl::new(cancel).with_client_ip(client_ip);
     if let Some(assertion) = &nip_fi_assertion {
@@ -619,21 +627,8 @@ async fn handle_active_connection(
     // Fix 3: when pre_built, use the already-armed pre_nip_fi_gate (created
     // before bootstrap in `handle_connection`) so the deadline is enforced
     // across the full session lifecycle.
-    let nip_fi_gate = pre_nip_fi_gate.unwrap_or_else(|| {
-        if let Some(deadline) = session_deadline {
-            let adm_time = (
-                connection_time.timestamp(),
-                connection_time.timestamp_subsec_nanos() as i32,
-            );
-            crate::nip_fi_gate::SessionAdmissionGate::new_with_admission_time(
-                deadline,
-                Some(adm_time),
-                cancel.clone(),
-            )
-        } else {
-            crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
-        }
-    });
+    let nip_fi_gate = pre_nip_fi_gate
+        .unwrap_or_else(|| build_nip_fi_gate(&state, session_deadline, connection_time, &cancel));
 
     let conn = Arc::new(ConnectionState {
         refusal_budget: Arc::clone(&close.refusals),

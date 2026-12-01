@@ -2881,17 +2881,12 @@ async fn handle_delete_group(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
-    // Soft-delete the channel, capturing its members and cancelling its
-    // pending NIP-SL scheduled sends in the same atomic transaction.
-    let schedules =
-        super::scheduled_send::channel_tag(state.relay_keypair.secret_key(), channel_id);
+    // Soft-delete the channel, capturing its members under the same lock so a
+    // concurrent join is either included or refused (and cancelling any pending
+    // NIP-SL scheduled sends for this channel).
     let deleted = state
         .db
-        .soft_delete_channel_capturing_members_with_schedule_tag(
-            tenant.community(),
-            channel_id,
-            Some((&schedules, chrono::Utc::now().timestamp())),
-        )
+        .soft_delete_channel_capturing_members(tenant.community(), channel_id)
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
 

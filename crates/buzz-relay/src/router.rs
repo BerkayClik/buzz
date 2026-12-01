@@ -930,18 +930,14 @@ async fn nip11_or_ws_handler(
     // NIP-FI §Deferred actions: read the WebSocket admission's time from the
     // durable storage clock NO LATER THAN the deny-set check (and root
     // connection lifetime L at that same instant). [FI-TRACE-DEFERRED-ACTIONS]
-    let ws_admission_time: Option<(i64, i32)> =
-        if nip_fi_assertion.is_some() && state.config.nip_fi.deferred_actions_enabled {
-            match state.db.storage_clock_now().await {
-                Ok(t) => Some(t),
-                Err(_) => {
-                    return http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
-                        .into_response();
-                }
-            }
-        } else {
-            None
-        };
+    let ws_admission_time = if nip_fi_assertion.is_some() {
+        match crate::nip_fi_http::sample_deferred_admission_time(&state).await {
+            Ok(t) => t,
+            Err(class) => return http_denial(class).into_response(),
+        }
+    } else {
+        None
+    };
 
     // S4 deny-map early-bounce check: runs after assertion validation, before bind_community.
     //
@@ -1087,24 +1083,19 @@ async fn nip11_or_ws_handler(
             // sampled before the deny-set check (or sample now for the late h2
             // / post-bind upgrade path, before handlers/auth.rs's deny check).
             // [FI-TRACE-LEASE-BOUND, FI-TRACE-DEFERRED-ACTIONS]
-            let connection_time = if nip_fi_assertion.is_some()
-                && state.config.nip_fi.deferred_actions_enabled
-            {
-                let (secs, nanos) = match ws_admission_time {
-                    Some(t) => t,
-                    None => match state.db.storage_clock_now().await {
+            let ws_admission_time = match (nip_fi_assertion.is_some(), ws_admission_time) {
+                (true, Some(t)) => Some(t),
+                (true, None) => {
+                    match crate::nip_fi_http::sample_deferred_admission_time(&state).await {
                         Ok(t) => t,
-                        Err(_) => {
-                            return http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
-                                .into_response();
-                        }
-                    },
-                };
-                chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos as u32)
-                    .unwrap_or_else(chrono::Utc::now)
-            } else {
-                chrono::Utc::now()
+                        Err(class) => return http_denial(class).into_response(),
+                    }
+                }
+                (false, _) => None,
             };
+            let connection_time = ws_admission_time
+                .and_then(|(s, n)| chrono::DateTime::<chrono::Utc>::from_timestamp(s, n as u32))
+                .unwrap_or_else(chrono::Utc::now);
             let shadow = shadow_assertion.map(|(a, community)| {
                 crate::nip_fi_shadow_session::ShadowSession::start(
                     &state,
@@ -2718,7 +2709,6 @@ mod tests {
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
             deferred_actions_enabled: false,
-            deferred_disconnect_capacity_per_issuer: 0,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -4592,7 +4582,6 @@ mod tests {
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
             deferred_actions_enabled: false,
-            deferred_disconnect_capacity_per_issuer: 0,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of

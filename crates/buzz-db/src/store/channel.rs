@@ -1925,25 +1925,13 @@ pub struct DeletedChannel {
 
 /// [`soft_delete_channel`], also returning who was a member at the deletion's
 /// serialization point: read under the same membership lock, so a join either
-/// commits first and is included, or waits and is then refused. `None` when the
-/// channel was already deleted or never existed.
+/// commits first and is included, or waits and is then refused. Cancels any
+/// pending NIP-SL scheduled sends for `channel_id` in the same transaction.
+/// `None` when the channel was already deleted or never existed.
 pub async fn soft_delete_channel_capturing_members(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: Uuid,
-) -> Result<Option<DeletedChannel>> {
-    soft_delete_channel_capturing_members_with_schedule_tag(pool, community_id, channel_id, None)
-        .await
-}
-
-/// Soft-delete `channel_id`, capturing its active members and (when
-/// `schedule_channel_tag` is given) cancelling its pending NIP-SL scheduled
-/// sends in the same admitted transaction.
-pub async fn soft_delete_channel_capturing_members_with_schedule_tag(
-    pool: &PgPool,
-    community_id: CommunityId,
-    channel_id: Uuid,
-    schedule_channel_tag: Option<(&[u8; 32], i64)>,
 ) -> Result<Option<DeletedChannel>> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -1974,15 +1962,13 @@ pub async fn soft_delete_channel_capturing_members_with_schedule_tag(
     .await?;
     soft_delete_on(&mut writer).await?;
     drop(writer);
-    if let Some((tag, now)) = schedule_channel_tag {
-        crate::scheduled_send::cancel_schedules_in_transaction(
-            &mut tx,
-            crate::scheduled_send::CancelTarget::Channel(tag),
-            "channel_deleted",
-            now,
-        )
-        .await?;
-    }
+    crate::scheduled_send::cancel_schedules_in_transaction(
+        &mut tx,
+        crate::scheduled_send::CancelTarget::Channel(channel_id),
+        "channel_deleted",
+        chrono::Utc::now().timestamp(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Some(DeletedChannel {
         channel_type,
@@ -2440,23 +2426,6 @@ impl Db {
         channel_id: Uuid,
     ) -> Result<Option<DeletedChannel>> {
         soft_delete_channel_capturing_members(&self.pool, community_id, channel_id).await
-    }
-
-    /// Soft-delete `channel_id`, capturing its active members and cancelling
-    /// its pending NIP-SL scheduled sends in the same admitted transaction.
-    pub async fn soft_delete_channel_capturing_members_with_schedule_tag(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        schedule_channel_tag: Option<(&[u8; 32], i64)>,
-    ) -> Result<Option<DeletedChannel>> {
-        soft_delete_channel_capturing_members_with_schedule_tag(
-            &self.pool,
-            community_id,
-            channel_id,
-            schedule_channel_tag,
-        )
-        .await
     }
 
     /// Archive ephemeral channels whose TTL deadline has passed.

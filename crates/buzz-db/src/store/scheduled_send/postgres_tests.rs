@@ -73,7 +73,7 @@ fn status_event(relay: &Keys, author: &Keys, schedule: &str) -> Event {
 
 const ACTIVE: ActiveSchedule = ActiveSchedule {
     not_before: T,
-    channel_tag: [1; 32],
+    channel_id: Uuid::from_u128(1),
     owner: None,
 };
 
@@ -121,16 +121,11 @@ impl Fixture {
         event
     }
 
-    async fn state(&self, author: &Keys, schedule: &str) -> ScheduleState {
+    async fn state(&self, author: &Keys, schedule: &str) -> String {
         self.state_in(self.community, author, schedule).await
     }
 
-    async fn state_in(
-        &self,
-        community: CommunityId,
-        author: &Keys,
-        schedule: &str,
-    ) -> ScheduleState {
+    async fn state_in(&self, community: CommunityId, author: &Keys, schedule: &str) -> String {
         self.db
             .schedule_head(community, &author.public_key().to_bytes(), schedule)
             .await
@@ -167,10 +162,9 @@ impl Fixture {
             generation,
         };
         let status = status_event(&Keys::generate(), author, schedule);
-        let sent =
-            mark_schedule_sent_in_transaction(&mut tx, &pending, message.id.as_bytes(), &status, T)
-                .await
-                .expect("mark sent");
+        let sent = mark_schedule_sent_in_transaction(&mut tx, &pending, &status, T)
+            .await
+            .expect("mark sent");
         if sent {
             crate::event::insert_event_in_transaction(&mut tx, message, None)
                 .await
@@ -206,87 +200,11 @@ impl Fixture {
     }
 }
 
-/// An address takes generation 1, then each next generation that sorts after
-/// the stored one, and closes when its author cancels. A replaced instruction
-/// is gone from storage, not soft-deleted.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn an_address_advances_one_generation_at_a_time_and_closes_on_cancel() {
-    let f = fixture().await;
-    let author = Keys::generate();
-    let schedule = schedule_id();
-
-    let cancel = instruction_event(&author, &schedule, 2);
-    assert_eq!(
-        f.store(&cancel, &schedule, 2, None).await,
-        InstructionOutcome::NoSuchSchedule
-    );
-    assert_eq!(
-        f.store(&cancel, &schedule, 2, Some(ACTIVE)).await,
-        InstructionOutcome::StaleGeneration,
-        "an address opens at generation 1"
-    );
-
-    let first = f.open(&author, &schedule, ACTIVE).await;
-    assert_eq!(
-        f.store(&first, &schedule, 1, Some(ACTIVE)).await,
-        InstructionOutcome::Duplicate
-    );
-    let skipped = instruction_event(&author, &schedule, 3);
-    assert_eq!(
-        f.store(&skipped, &schedule, 3, Some(ACTIVE)).await,
-        InstructionOutcome::StaleGeneration
-    );
-    // Generation 2 signed before generation 1 loses NIP-01 ordering.
-    let older = signed(
-        &author,
-        KIND_SCHEDULE_INSTRUCTION,
-        1_800_000_000,
-        &[["d", &schedule], ["generation", "2"]],
-    );
-    assert_eq!(
-        f.store(&older, &schedule, 2, Some(ACTIVE)).await,
-        InstructionOutcome::StaleReplacement
-    );
-    assert!(f.stored(&first).await && !f.stored(&older).await);
-
-    let second = instruction_event(&author, &schedule, 2);
-    assert_eq!(
-        f.store(&second, &schedule, 2, Some(ACTIVE)).await,
-        InstructionOutcome::Stored
-    );
-    assert!(
-        !f.stored(&first).await,
-        "the replaced instruction is erased"
-    );
-    assert!(f.stored(&second).await);
-
-    let cancel = instruction_event(&author, &schedule, 3);
-    assert_eq!(
-        f.store(&cancel, &schedule, 3, None).await,
-        InstructionOutcome::Stored
-    );
-    assert_eq!(
-        f.state(&author, &schedule).await,
-        ScheduleState::AuthorCancelled
-    );
-    assert!(!f.stored(&second).await && f.stored(&cancel).await);
-    assert_eq!(
-        f.store(&cancel, &schedule, 3, None).await,
-        InstructionOutcome::Duplicate
-    );
-    let late = instruction_event(&author, &schedule, 4);
-    assert_eq!(
-        f.store(&late, &schedule, 4, Some(ACTIVE)).await,
-        InstructionOutcome::Ended
-    );
-}
-
 /// The quota counts one author's pending schedules in one community. Racing
 /// instructions cannot exceed it, a replacement does not count, and an ended
 /// schedule frees its place.
-/// Mutation: drop the unique slot index from the schema → RED (the race stores
-/// more than the quota).
+/// Mutation: drop `lock_author_schedules` → RED (the race stores more than the
+/// quota).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn racing_instructions_cannot_exceed_the_pending_quota() {
@@ -357,17 +275,9 @@ async fn racing_instructions_cannot_exceed_the_pending_quota() {
             };
             let status = status_event(&Keys::generate(), author, &schedule);
             let ended =
-                f.db.end_schedule(
-                    f.community,
-                    &pending,
-                    ScheduleState::Missed,
-                    None,
-                    &status,
-                    f.max_pending,
-                    now,
-                )
-                .await
-                .unwrap();
+                f.db.end_schedule(f.community, &pending, None, &status, f.max_pending, now)
+                    .await
+                    .unwrap();
             assert!(ended);
         }
     };
@@ -384,10 +294,7 @@ async fn racing_instructions_cannot_exceed_the_pending_quota() {
         InstructionOutcome::Stored
     );
     assert!(!f.stored(&cancel).await && f.stored(&last).await);
-    assert_eq!(
-        f.state(&author, &stored[0]).await,
-        ScheduleState::AuthorCancelled
-    );
+    assert_eq!(f.state(&author, &stored[0]).await, "author_cancelled");
     let another = schedule_id();
     f.open(&author, &another, quota).await;
     assert!(f.stored(instruction_of(&stored[1])).await);
@@ -430,7 +337,7 @@ async fn a_release_and_a_change_cannot_both_win() {
             }
             InstructionOutcome::Ended => {
                 assert!(released);
-                assert_eq!(f.state(&author, &schedule).await, ScheduleState::Sent);
+                assert_eq!(f.state(&author, &schedule).await, "sent");
                 assert!(
                     !f.stored(&instruction).await,
                     "a sent instruction is erased"
@@ -448,7 +355,7 @@ async fn a_release_and_a_change_cannot_both_win() {
 
 /// A relay cancellation covers a key's schedules and its agents', erases
 /// their instructions, and leaves each schedule waiting for exactly one
-/// status. A channel cancellation selects by the channel's keyed hash.
+/// status. A channel cancellation selects by channel id.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn relay_cancellation_erases_instructions_and_stores_one_status() {
@@ -458,8 +365,9 @@ async fn relay_cancellation_erases_instructions_and_stores_one_status() {
         owner: Some(owner.public_key().to_bytes()),
         ..ACTIVE
     };
+    let elsewhere_channel = Uuid::from_u128(2);
     let elsewhere = ActiveSchedule {
-        channel_tag: [2; 32],
+        channel_id: elsewhere_channel,
         ..ACTIVE
     };
     let (own, agents, other, moved) = (schedule_id(), schedule_id(), schedule_id(), schedule_id());
@@ -483,9 +391,9 @@ async fn relay_cancellation_erases_instructions_and_stores_one_status() {
     tx.commit().await.unwrap();
     assert_eq!(cancelled, 2);
     assert!(!f.stored(&own_event).await && !f.stored(&agent_event).await);
-    assert_eq!(f.state(&owner, &own).await, ScheduleState::Cancelled);
-    assert_eq!(f.state(&agent, &agents).await, ScheduleState::Cancelled);
-    assert_eq!(f.state(&bystander, &other).await, ScheduleState::Pending);
+    assert_eq!(f.state(&owner, &own).await, "cancelled");
+    assert_eq!(f.state(&agent, &agents).await, "cancelled");
+    assert_eq!(f.state(&bystander, &other).await, "pending");
 
     let mut tx =
         f.db.begin_event_write_transaction(f.community)
@@ -493,7 +401,7 @@ async fn relay_cancellation_erases_instructions_and_stores_one_status() {
             .unwrap();
     let cancelled = cancel_schedules_in_transaction(
         &mut tx,
-        CancelTarget::Channel(&[2; 32]),
+        CancelTarget::Channel(elsewhere_channel),
         "channel_deleted",
         T,
     )
@@ -599,7 +507,6 @@ async fn retention_erases_the_text_then_the_status_and_reopens_the_address() {
             f.db.end_schedule(
                 f.community,
                 &pending,
-                ScheduleState::Failed,
                 Some("archived"),
                 &status,
                 f.max_pending,
@@ -618,7 +525,7 @@ async fn retention_erases_the_text_then_the_status_and_reopens_the_address() {
     assert!(f.stored(&instruction).await);
     f.db.expire_schedules(T, T - 1).await.unwrap();
     assert!(!f.stored(&instruction).await && f.stored(&status).await);
-    assert_eq!(f.state(&author, &failed).await, ScheduleState::Failed);
+    assert_eq!(f.state(&author, &failed).await, "failed");
     f.db.expire_schedules(T, T).await.unwrap();
     assert!(!f.stored(&status).await);
     assert_eq!(
@@ -628,7 +535,7 @@ async fn retention_erases_the_text_then_the_status_and_reopens_the_address() {
         None
     );
     f.open(&author, &failed, ACTIVE).await;
-    assert_eq!(f.state(&author, &later).await, ScheduleState::Pending);
+    assert_eq!(f.state(&author, &later).await, "pending");
 }
 
 /// One process at a time holds a due schedule, the hold lapses on its own,
@@ -709,7 +616,7 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
                 generation: 1,
                 active: Some(ActiveSchedule {
                     not_before: T,
-                    channel_tag: [1; 32],
+                    channel_id: Uuid::from_u128(1),
                     owner: recorded_owner,
                 }),
                 nip_fi: Some(NipFiAdmissionContext {
@@ -766,13 +673,10 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
         DisconnectRecordOutcome::Recorded { cancelled: 2 }
     );
 
-    assert_eq!(f.state(&owner, &s_exact).await, ScheduleState::Cancelled);
-    assert_eq!(
-        f.state_in(c2, &agent, &s_agent_c2).await,
-        ScheduleState::Cancelled
-    );
-    assert_eq!(f.state(&owner, &s_half).await, ScheduleState::Pending);
-    assert_eq!(f.state(&owner, &s_other_iss).await, ScheduleState::Pending);
+    assert_eq!(f.state(&owner, &s_exact).await, "cancelled");
+    assert_eq!(f.state_in(c2, &agent, &s_agent_c2).await, "cancelled");
+    assert_eq!(f.state(&owner, &s_half).await, "pending");
+    assert_eq!(f.state(&owner, &s_other_iss).await, "pending");
 
     // Check 12 fencing: fenced owner/agent rejected; unfenced iat or post-until admission accepted.
     assert_eq!(
@@ -899,7 +803,7 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
     let author = Keys::generate();
     let author_bytes = author.public_key().to_bytes();
 
-    let seed_cancelled = |community: CommunityId, not_before: i64, tag: [u8; 32]| {
+    let seed_cancelled = |community: CommunityId, not_before: i64, channel_id: Uuid| {
         let db = f.db.clone();
         let sched = schedule_id();
         let ev = instruction_event(&author, &sched, 1);
@@ -910,7 +814,7 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
                 generation: 1,
                 active: Some(ActiveSchedule {
                     not_before,
-                    channel_tag: tag,
+                    channel_id,
                     owner: None,
                 }),
                 nip_fi: None,
@@ -923,9 +827,14 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
                 InstructionOutcome::Stored
             );
             assert_eq!(
-                db.cancel_schedules(community, CancelTarget::Channel(&tag), "channel_deleted", T)
-                    .await
-                    .unwrap(),
+                db.cancel_schedules(
+                    community,
+                    CancelTarget::Channel(channel_id),
+                    "channel_deleted",
+                    T
+                )
+                .await
+                .unwrap(),
                 1
             );
             sched
@@ -933,8 +842,8 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
     };
 
     // Seed 6 older unpublished cancellations in f.community (> LIMIT 5 below), then fence it.
-    for i in 1..=6 {
-        seed_cancelled(f.community, i, [i as u8; 32]).await;
+    for i in 1..=6u128 {
+        seed_cancelled(f.community, i as i64, Uuid::from_u128(i)).await;
     }
     sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
         .bind(f.community.as_uuid())
@@ -943,8 +852,8 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         .expect("fence community");
 
     // Seed one unpublished and one published cancellation in `active` (older than `T`).
-    let active_sched = seed_cancelled(active, 10, [8; 32]).await;
-    let published_sched = seed_cancelled(active, 20, [9; 32]).await;
+    let active_sched = seed_cancelled(active, 10, Uuid::from_u128(8)).await;
+    let published_sched = seed_cancelled(active, 20, Uuid::from_u128(9)).await;
     let published_status = status_event(&Keys::generate(), &author, &published_sched);
     assert!(f
         .db

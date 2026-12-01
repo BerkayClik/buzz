@@ -13,73 +13,15 @@ pub(crate) async fn validate_media_references(
 }
 
 /// Read-only media reference validation for check-only scheduled-message
-/// acceptance and scheduled-release validation/refusal: checks accessibility
-/// without recording `media_publications` so a refused, cancelled, or
-/// race-lost schedule never consumes uploader preview access.
+/// acceptance and release refusal diagnostics: checks accessibility without
+/// recording `media_publications` so acceptance never consumes uploader
+/// preview access before release.
 pub(crate) async fn check_media_references_readonly(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
 ) -> Result<(), IngestError> {
     validate_media_references_inner(tenant, state, event, false).await
-}
-
-fn publication_hashes_for(tenant: &TenantContext, state: &AppState, event: &Event) -> Vec<String> {
-    let base = crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
-    buzz_core::media::publication_hashes(event, &base)
-        .into_iter()
-        .collect()
-}
-
-/// Record media publications inside an open scheduled-release transaction in
-/// `Enforce` mode so publication markers commit atomically with the stored
-/// message and roll back on lost cancel/replacement races.
-pub(crate) async fn record_media_publications_in_transaction(
-    tenant: &TenantContext,
-    state: &AppState,
-    tx: &mut buzz_db::AdmittedTx,
-    event: &Event,
-) -> Result<(), IngestError> {
-    let mode = state.config.media_read_mode;
-    if mode != MediaReadMode::Enforce {
-        return Ok(());
-    }
-    let hashes = publication_hashes_for(tenant, state, event);
-    if !hashes.is_empty()
-        && buzz_db::media::record_media_publications_in_transaction(tx, &hashes)
-            .await
-            .is_err()
-    {
-        metrics::counter!("buzz_media_publication_access_total", "mode" => mode.label(), "reason" => "record_error").increment(1);
-        return Err(IngestError::Internal(
-            "error: media publication recording failed".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Best-effort post-commit media publication recording for `Shadow` mode
-/// scheduled releases. Never changes acceptance on error, and only runs after
-/// the message and `sent` schedule state have committed.
-pub(crate) async fn record_media_publications_shadow(
-    tenant: &TenantContext,
-    state: &AppState,
-    event: &Event,
-) {
-    let mode = state.config.media_read_mode;
-    if mode != MediaReadMode::Shadow {
-        return;
-    }
-    let hashes = publication_hashes_for(tenant, state, event);
-    if !hashes.is_empty()
-        && state
-            .db
-            .record_media_publications(tenant.community(), hashes)
-            .await
-            .is_err()
-    {
-        metrics::counter!("buzz_media_publication_access_total", "mode" => mode.label(), "reason" => "record_error").increment(1);
-    }
 }
 
 async fn validate_media_references_inner(

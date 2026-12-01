@@ -741,8 +741,7 @@ mod tests {
     // relay serves one only where send later is enabled.
     #[tokio::test]
     async fn send_later_is_advertised_only_where_a_switch_is_on() {
-        use crate::handlers::scheduled_release::RELEASING_FLAG;
-        use crate::handlers::scheduled_send::ACCEPTING_FLAG;
+        use crate::handlers::scheduled_send::{ACCEPTING_FLAG, ENABLED_FLAG};
         let base = crate::state::tests::test_state_with_unreachable_database_url(
             "postgres://127.0.0.1:1/none",
         )
@@ -763,7 +762,7 @@ mod tests {
             no_self.feature_flags =
                 std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
                     "test",
-                    std::sync::Arc::new(On(&[ACCEPTING_FLAG, RELEASING_FLAG])),
+                    std::sync::Arc::new(On(&[ACCEPTING_FLAG, ENABLED_FLAG])),
                 ));
             let document = serde_json::to_value(
                 super::nip11_document(&no_self, "relay.example")
@@ -779,9 +778,9 @@ mod tests {
 
         const CASES: [(&[buzz_feature_flags::BooleanFlag], Option<bool>); 4] = [
             (&[], None),
-            (&[RELEASING_FLAG], Some(false)),
+            (&[ENABLED_FLAG], Some(false)),
             (&[ACCEPTING_FLAG], Some(true)),
-            (&[ACCEPTING_FLAG, RELEASING_FLAG], Some(true)),
+            (&[ACCEPTING_FLAG, ENABLED_FLAG], Some(true)),
         ];
         for (on, accepting) in CASES {
             let mut state = (*base).clone();

@@ -963,7 +963,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
 
     let deferred = super::ingest::DeferredActionAdmission {
         nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {
-            super::ingest::DeferredNipFi::from_assertion(a, conn.nip_fi_gate.admission_time())
+            super::ingest::DeferredNipFi::from_assertion(a, conn.nip_fi_gate.admission_time)
         }),
         nip_oa_auth_tag: conn.nip_fi_gate.nip_oa_auth_tag(),
         admitted_owner: conn

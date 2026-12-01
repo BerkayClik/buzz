@@ -13,7 +13,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::create_channel;
-use super::scheduled_send::{Limits, ACCEPTING_FLAG, DUPLICATE};
+use super::scheduled_send::{
+    ACCEPTING_FLAG, DUPLICATE, MAX_CONTENT_LEN, MAX_NOT_BEFORE_DELTA, MAX_PENDING,
+};
 use super::system_channel_postgres_tests::{fixture, req, Fixture, LiveReq};
 use crate::handlers::ingest::{ingest_event, HttpAuthMethod, IngestAuth, IngestError};
 use crate::state::AppState;
@@ -217,6 +219,17 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
     });
     let mut live = LiveReq::open(&b.f, &b.author, json!([own])).await;
 
+    // Head rules on an empty address: cancel requires an existing send and
+    // opening requires generation 1.
+    assert_eq!(
+        b.submit(&b.cancel(&address, 2, b.now - 3)).await,
+        refused("invalid: no such send")
+    );
+    assert_eq!(
+        b.submit(&b.active(&address, 2, due, b.now - 3)).await,
+        refused("invalid: stale generation")
+    );
+
     // Schedule: stored, delivered to the author, and the message is not sent.
     let first = b.active(&address, 1, due, b.now - 2);
     assert_eq!(b.submit(&first).await, Ok(String::new()));
@@ -225,7 +238,12 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
     assert!(b.messages().await.is_empty());
     assert_eq!(b.submit(&first).await, Ok(DUPLICATE.to_string()));
 
-    // Edit: the next generation replaces the stored instruction.
+    // Edit: generation 2 dated before generation 1 loses NIP-01 ordering; a
+    // newer generation 2 replaces the stored instruction.
+    assert_eq!(
+        b.submit(&b.active(&address, 2, due + 60, b.now - 3)).await,
+        refused("invalid: stale replacement")
+    );
     let second = b.active(&address, 2, due + 60, b.now - 1);
     assert_eq!(b.submit(&second).await, Ok(String::new()));
     assert_eq!(live.next_event().await.2, second.id.to_hex());
@@ -273,11 +291,11 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
                     generation: 1,
                     active: Some(ActiveSchedule {
                         not_before: due,
-                        channel_tag: [0; 32],
+                        channel_id: b.channel,
                         owner: None,
                     }),
                     nip_fi: None,
-                    max_pending: Limits::RECOMMENDED.max_pending,
+                    max_pending: MAX_PENDING,
                 },
                 b.now,
             )
@@ -327,7 +345,7 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
         .await
         .expect("archive");
 
-    let far = b.now + Limits::RECOMMENDED.max_not_before_delta + 60;
+    let far = b.now + MAX_NOT_BEFORE_DELTA + 60;
     let cases = [
         (
             "invalid: not_before in the past",
@@ -400,15 +418,13 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
     let inner_body = "a".repeat(256 * 1024);
     let inner_event = signed(&b.author, 9, due, &[&["h", &h]], &inner_body);
     let inner_json = serde_json::to_string(&inner_event).expect("json");
-    assert!(
-        inner_json.len() > 256 * 1024 && inner_json.len() <= Limits::RECOMMENDED.max_content_len
-    );
+    assert!(inner_json.len() > 256 * 1024 && inner_json.len() <= MAX_CONTENT_LEN);
     let big_addr = new_address();
     let big_instr = b.sealed(&big_addr, 1, due, b.now, &inner_json);
     assert_eq!(b.submit(&big_instr).await, Ok(String::new()));
 
     // Above 384 KiB MUST be rejected.
-    let over_cap = "x".repeat(Limits::RECOMMENDED.max_content_len + 1);
+    let over_cap = "x".repeat(MAX_CONTENT_LEN + 1);
     let over_instr = b.sealed(&new_address(), 1, due, b.now, &over_cap);
     assert!(b.submit(&over_instr).await.is_err());
 

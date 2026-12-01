@@ -2869,32 +2869,15 @@ async fn ingest_event_in_mode(
         });
     }
 
-    // A resent instruction that is already the head of its address is
-    // confirmed whatever its age, so a client that lost the `OK` can retry.
-    if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
-        && event.pubkey == *auth.pubkey()
-        && super::scheduled_send::is_stored_head(state, tenant, &event).await?
-    {
-        emit(
-            tracer,
-            TraceAction::WriteInsertGlobal {
-                msg_id: msg_id_label(event.id.as_bytes()),
-                claimed_community: claimed_community_from_event(&event),
-            },
-            state_for_request(tenant, auth.pubkey()),
-        );
-        return Ok(IngestResult {
-            event_id: event_id_hex,
-            accepted: true,
-            message: super::scheduled_send::DUPLICATE.into(),
-        });
-    }
-
     const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900; // ±15 minutes
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
-    // A scheduled message is dated at its release time.
-    if matches!(mode, IngestMode::Live) && (event_ts - now).abs() > MAX_TIMESTAMP_DRIFT_SECS {
+    // Scheduled messages are dated at release time; kind:30360 checks timestamp
+    // drift inside `scheduled_send::accept` right after its duplicate-head check.
+    if matches!(mode, IngestMode::Live)
+        && kind_u32 != buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+        && (event_ts - now).abs() > MAX_TIMESTAMP_DRIFT_SECS
+    {
         return Err(IngestError::Rejected(
             "invalid: event timestamp too far from server time".into(),
         ));
@@ -2910,7 +2893,7 @@ async fn ingest_event_in_mode(
 
     const MAX_EVENT_CONTENT_BYTES: usize = 256 * 1024; // 256 KB
     let max_content_bytes = if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
-        super::scheduled_send::Limits::RECOMMENDED.max_content_len
+        super::scheduled_send::MAX_CONTENT_LEN
     } else {
         MAX_EVENT_CONTENT_BYTES
     };
@@ -2963,15 +2946,11 @@ async fn ingest_event_in_mode(
 
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
     // (`IngestMode::ScheduledCheck`) so NIP-SL checks 2–10 and NIP-FI fencing
-    // run in spec order without premature attachment diagnostics. Scheduled
-    // checks and releases validate read-only here; releases record
-    // `media_publications` only when `scheduled_release::store` commits.
+    // run in spec order. Check-only acceptance validates read-only so it does
+    // not consume uploader previews; live sends and releases record normally.
     if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
         // Validated on the opened inner message inside `scheduled_send::accept`.
-    } else if matches!(
-        mode,
-        IngestMode::ScheduledCheck | IngestMode::ScheduledRelease(_)
-    ) {
+    } else if matches!(mode, IngestMode::ScheduledCheck) {
         super::media_access::check_media_references_readonly(tenant, state, &event).await?;
     } else {
         super::media_access::validate_media_references(tenant, state, &event).await?;

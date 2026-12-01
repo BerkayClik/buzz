@@ -11,48 +11,30 @@ use buzz_db::scheduled_send::{
 };
 use buzz_feature_flags::{BooleanFlag, EvaluationContext};
 use buzz_pubsub::EventTopic;
-use hmac::{Hmac, KeyInit as _, Mac as _};
-use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, SecretKey, Tag, Timestamp};
+use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
-use sha2::Sha256;
 
 use super::ingest::{DeferredActionAdmission, IngestAuth, IngestError};
 use crate::state::AppState;
 
-/// The limits a relay advertises in its `send_later` descriptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    /// How far ahead a message may be scheduled, in seconds.
-    pub max_not_before_delta: i64,
-    /// Pending schedules one author may have in a community.
-    pub max_pending: i32,
-    /// How long after its time a message may still be released, in seconds.
-    pub release_window: i64,
-    /// How long the instruction of a failed or missed schedule stays readable.
-    pub text_retention: i64,
-    /// How long a status stays readable.
-    pub status_retention: i64,
-    /// Maximum length of instruction content, in bytes.
-    pub max_content_len: usize,
-}
-
-impl Limits {
-    /// The limits NIP-SL recommends.
-    pub const RECOMMENDED: Self = Self {
-        max_not_before_delta: 120 * 24 * 60 * 60,
-        max_pending: 100,
-        release_window: 15 * 60,
-        text_retention: 7 * 24 * 60 * 60,
-        status_retention: 30 * 24 * 60 * 60,
-        // 384 KiB: covers typical UTF-8 inner messages up to 256 KiB
-        // (`MAX_EVENT_CONTENT_BYTES`) plus tags and JSON structure while
-        // staying below `DEFAULT_MAX_FRAME_BYTES` (512 KiB). Worst-case
-        // escape-heavy JSON-in-JSON payloads or lowered `BUZZ_MAX_FRAME_BYTES`
-        // are still bounded fail-closed by the transport frame limit.
-        max_content_len: 384 * 1024,
-    };
-}
+/// How far ahead a message may be scheduled, in seconds (120 days).
+pub(crate) const MAX_NOT_BEFORE_DELTA: i64 = 120 * 24 * 60 * 60;
+/// Pending schedules one author may have in a community, and ended instructions kept.
+pub(crate) const MAX_PENDING: i32 = 100;
+/// How long after its time a message may still be released, in seconds (15 minutes).
+pub(crate) const RELEASE_WINDOW: i64 = 15 * 60;
+/// How long the instruction of a failed or missed schedule stays readable (7 days).
+pub(crate) const TEXT_RETENTION: i64 = 7 * 24 * 60 * 60;
+/// How long a status stays readable (30 days).
+pub(crate) const STATUS_RETENTION: i64 = 30 * 24 * 60 * 60;
+/// Maximum length of instruction content, in bytes (384 KiB).
+///
+/// Covers typical UTF-8 inner messages up to 256 KiB (`MAX_EVENT_CONTENT_BYTES`)
+/// plus tags and JSON structure while staying below `DEFAULT_MAX_FRAME_BYTES`
+/// (512 KiB). Worst-case escape-heavy JSON-in-JSON payloads or lowered
+/// `BUZZ_MAX_FRAME_BYTES` are still bounded fail-closed by the transport frame limit.
+pub(crate) const MAX_CONTENT_LEN: usize = 384 * 1024;
 
 /// Clock difference allowed between a client and the relay on a send now.
 pub(crate) const PAST_TOLERANCE_SECS: i64 = 60;
@@ -60,25 +42,26 @@ pub(crate) const PAST_TOLERANCE_SECS: i64 = 60;
 /// The message kinds that may be scheduled.
 pub const SCHEDULABLE_KINDS: &[u32] = &[buzz_core::kind::KIND_STREAM_MESSAGE];
 
-/// Per-community switch for accepting schedules. While it is off the relay
-/// refuses active instructions; cancels are still accepted.
+/// Per-community switch enabling scheduled sends (releasing and cancelling).
+/// Turning [`ACCEPTING_FLAG`] on implies this switch; turning [`ACCEPTING_FLAG`]
+/// off while this switch stays on drains pending sends (`accepting: false`).
+pub const ENABLED_FLAG: BooleanFlag = BooleanFlag::new("buzz.relay.scheduled-sends.enabled", false);
+
+/// Per-community switch for accepting active schedules (new sends and edits).
+/// Implies [`ENABLED_FLAG`]; while it is off, cancels are still accepted.
 pub const ACCEPTING_FLAG: BooleanFlag =
     BooleanFlag::new("buzz.relay.scheduled-sends.accepting", false);
-
-// A complete read is one page of up to `2 * max_pending` instructions, so
-// the page limit the relay advertises must hold them.
-const _: () =
-    assert!(buzz_db::DEFAULT_MAX_PAGE_LIMIT >= 2 * Limits::RECOMMENDED.max_pending as i64);
-const _: () = assert!(Limits::RECOMMENDED.status_retention > Limits::RECOMMENDED.text_retention);
-const _: () = assert!(Limits::RECOMMENDED.release_window > PAST_TOLERANCE_SECS);
-const _: () = assert!(Limits::RECOMMENDED.max_content_len > 256 * 1024);
-const _: () = assert!(Limits::RECOMMENDED.max_content_len < crate::config::DEFAULT_MAX_FRAME_BYTES);
 
 /// The NIP-11 `supported_extensions` entry that goes with the descriptor.
 pub(crate) const EXTENSION: &str = "buzz-send-later";
 
 fn nip_fi_blocks_deferred(state: &AppState) -> bool {
     state.config.nip_fi.mode.evaluates() && !state.config.nip_fi.deferred_actions_enabled
+}
+
+/// Whether send later is enabled (releasing pending sends) in `community`.
+pub(crate) fn is_enabled(state: &AppState, community: CommunityId) -> bool {
+    enabled(state, ACCEPTING_FLAG, community) || enabled(state, ENABLED_FLAG, community)
 }
 
 /// The NIP-11 `send_later` descriptor of `community`, or `None` when send
@@ -90,21 +73,20 @@ pub(crate) fn descriptor(state: &AppState, community: CommunityId) -> Option<ser
         return None;
     }
     let accepting = enabled(state, ACCEPTING_FLAG, community);
-    if !accepting && !enabled(state, super::scheduled_release::RELEASING_FLAG, community) {
+    if !accepting && !enabled(state, ENABLED_FLAG, community) {
         return None;
     }
-    let limits = Limits::RECOMMENDED;
     Some(serde_json::json!({
         "v": 1,
         "accepting": accepting,
         "kinds": SCHEDULABLE_KINDS,
         "limitation": {
-            "max_not_before_delta": limits.max_not_before_delta,
-            "max_pending": limits.max_pending,
-            "release_window": limits.release_window,
-            "text_retention": limits.text_retention,
-            "status_retention": limits.status_retention,
-            "max_content_len": limits.max_content_len,
+            "max_not_before_delta": MAX_NOT_BEFORE_DELTA,
+            "max_pending": MAX_PENDING,
+            "release_window": RELEASE_WINDOW,
+            "text_retention": TEXT_RETENTION,
+            "status_retention": STATUS_RETENTION,
+            "max_content_len": MAX_CONTENT_LEN,
         },
     }))
 }
@@ -300,19 +282,6 @@ pub(crate) fn verify_scheduled_message_owner(
     Ok(())
 }
 
-/// The value stored for a pending schedule in place of its channel.
-///
-/// A keyed hash under the executor secret: the relay can find the schedules of
-/// a deleted channel, and a reader of storage without that secret cannot learn
-/// which channel a pending schedule is for.
-pub(crate) fn channel_tag(executor: &SecretKey, channel: uuid::Uuid) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256>>::new_from_slice(&executor.to_secret_bytes())
-        .expect("HMAC-SHA256 takes a key of any length");
-    mac.update(b"scheduled send channel tag\0");
-    mac.update(channel.as_bytes());
-    mac.finalize().into_bytes().into()
-}
-
 /// How a schedule ended, as its status reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome<'a> {
@@ -379,27 +348,6 @@ fn refused(message: &str) -> IngestError {
     IngestError::Rejected(message.to_string())
 }
 
-/// Whether `event` already is the stored head of the address it names.
-pub(crate) async fn is_stored_head(
-    state: &AppState,
-    tenant: &TenantContext,
-    event: &Event,
-) -> Result<bool, IngestError> {
-    let schedule_id = event.tags.iter().find_map(|tag| match tag.as_slice() {
-        [name, value] if name == "d" && is_schedule_id(value) => Some(value.as_str()),
-        _ => None,
-    });
-    let Some(schedule_id) = schedule_id else {
-        return Ok(false);
-    };
-    let head = state
-        .db
-        .schedule_head(tenant.community(), &event.pubkey.to_bytes(), schedule_id)
-        .await
-        .map_err(internal)?;
-    Ok(head.is_some_and(|head| head.instruction_id == event.id.as_bytes()))
-}
-
 /// Whether an instruction was newly stored (`true`) or already was the head of
 /// its address (`false`), or the `OK` message that refuses it.
 fn accepted(outcome: InstructionOutcome) -> Result<bool, IngestError> {
@@ -448,18 +396,41 @@ pub(crate) async fn accept(
     deferred: Option<&DeferredActionAdmission>,
     now: i64,
 ) -> Result<bool, IngestError> {
-    let limits = Limits::RECOMMENDED;
+    const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900;
     let community = tenant.community();
-    let instruction = parse_instruction(event, limits.max_content_len).map_err(refused)?;
     let author = event.pubkey.to_bytes();
 
-    // What the stored head decides comes before every later check. The store
-    // decides it again, in its transaction, on the head it writes over.
-    let head = state
-        .db
-        .schedule_head(community, &author, instruction.schedule_id)
-        .await
-        .map_err(internal)?;
+    // Check 2 (NIP-SL): a resent instruction that already is the head of its
+    // address is confirmed whatever its age, ahead of timestamp drift (check 3).
+    let d_tag = event.tags.iter().find_map(|tag| match tag.as_slice() {
+        [name, value] if name == "d" && is_schedule_id(value) => Some(value.as_str()),
+        _ => None,
+    });
+    let head = match d_tag {
+        Some(schedule_id) => state
+            .db
+            .schedule_head(community, &author, schedule_id)
+            .await
+            .map_err(internal)?,
+        None => None,
+    };
+    if head
+        .as_ref()
+        .is_some_and(|head| head.instruction_id == event.id.as_bytes())
+    {
+        return Ok(false);
+    }
+
+    // Check 3: `created_at` within the relay's ±900 s tolerance.
+    if (event.created_at.as_secs() as i64 - now).abs() > MAX_TIMESTAMP_DRIFT_SECS {
+        return Err(refused("invalid: event timestamp too far from server time"));
+    }
+
+    // Check 4: tags and content length.
+    let instruction = parse_instruction(event, MAX_CONTENT_LEN).map_err(refused)?;
+
+    // Checks 5–6: what the stored head decides comes before every later check.
+    // The store decides it again inside the locked transaction.
     if let Some(outcome) = InstructionOutcome::decided_by_head(
         head.as_ref(),
         event,
@@ -490,7 +461,7 @@ pub(crate) async fn accept(
             if not_before < now - PAST_TOLERANCE_SECS {
                 return Err(refused("invalid: not_before in the past"));
             }
-            if not_before > now + limits.max_not_before_delta {
+            if not_before > now + MAX_NOT_BEFORE_DELTA {
                 return Err(refused("invalid: not_before too far"));
             }
             let (message, channel) =
@@ -508,10 +479,9 @@ pub(crate) async fn accept(
             super::ingest::check_scheduled_message(state, tracer, tenant, message, auth.clone())
                 .await
                 .map_err(scheduled_message_refusal)?;
-            let key = state.relay_keypair.secret_key();
             Some(ActiveSchedule {
                 not_before,
-                channel_tag: channel_tag(key, channel),
+                channel_id: channel,
                 owner: stored_owner,
             })
         }
@@ -546,7 +516,7 @@ pub(crate) async fn accept(
                 generation: instruction.generation,
                 active,
                 nip_fi,
-                max_pending: limits.max_pending,
+                max_pending: MAX_PENDING,
             },
             now,
         )
@@ -626,57 +596,37 @@ mod tests {
 
     #[test]
     fn anything_outside_the_two_forms_is_malformed() {
-        type Tags = Vec<&'static [&'static str]>;
-        fn with(extra: &'static [&'static str]) -> Tags {
-            let mut tags = ACTIVE.to_vec();
-            tags.push(extra);
-            tags
-        }
-        fn without(name: &str) -> Tags {
-            ACTIVE
-                .iter()
-                .copied()
-                .filter(|tag| tag[0] != name)
-                .collect()
-        }
-        fn replace(tag: &'static [&'static str]) -> Tags {
-            ACTIVE
-                .iter()
-                .map(|old| if old[0] == tag[0] { tag } else { *old })
-                .collect()
-        }
-        let cases: Vec<(&str, Tags, &str)> = vec![
-            ("channel tag", with(&["h", "x"]), "c"),
-            ("mention tag", with(&["p", "x"]), "c"),
-            ("legacy exec tag", with(&["exec", "2026-11"]), "c"),
-            ("repeated tag", with(&["d", ID]), "c"),
-            ("extra tag value", replace(&["d", ID, "x"]), "c"),
-            ("tag without a value", with(&["alt"]), "c"),
-            ("no d", without("d"), "c"),
+        const D: &[&str] = &["d", ID];
+        const NB: &[&str] = &["not_before", "1900000000"];
+        const G: &[&str] = &["generation", "1"];
+        let cases: &[(&str, &[&[&str]], &str)] = &[
+            ("channel tag", &[D, NB, G, &["h", "x"]], "c"),
+            ("mention tag", &[D, NB, G, &["p", "x"]], "c"),
+            ("legacy exec tag", &[D, NB, G, &["exec", "2026-11"]], "c"),
+            ("repeated tag", &[D, NB, G, D], "c"),
+            ("extra tag value", &[&["d", ID, "x"], NB, G], "c"),
+            ("tag without a value", &[D, NB, G, &["alt"]], "c"),
+            ("no d", &[NB, G], "c"),
             (
                 "uppercase d",
-                replace(&["d", "A3F8C2E1B4D79600E5D2F1A8C3B6094D"]),
+                &[&["d", "A3F8C2E1B4D79600E5D2F1A8C3B6094D"], NB, G],
                 "c",
             ),
-            ("short d", replace(&["d", "a3f8"]), "c"),
-            ("no generation", without("generation"), "c"),
-            ("generation zero", replace(&["generation", "0"]), "c"),
+            ("short d", &[&["d", "a3f8"], NB, G], "c"),
+            ("no generation", &[D, NB], "c"),
+            ("generation zero", &[D, NB, &["generation", "0"]], "c"),
             (
                 "generation with a sign",
-                replace(&["generation", "+1"]),
+                &[D, NB, &["generation", "+1"]],
                 "c",
             ),
-            ("active form without content", ACTIVE.to_vec(), ""),
-            ("content over the limit", ACTIVE.to_vec(), "cccccc"),
-            (
-                "cancel with content",
-                vec![&["d", ID], &["generation", "2"]],
-                "c",
-            ),
+            ("active form without content", ACTIVE, ""),
+            ("content over the limit", ACTIVE, "cccccc"),
+            ("cancel with content", &[D, &["generation", "2"]], "c"),
         ];
         for (name, tags, content) in cases {
             assert_eq!(
-                parse_instruction(&instruction(&tags, content), 5),
+                parse_instruction(&instruction(tags, content), 5),
                 Err(MALFORMED_SCHEDULE),
                 "{name}"
             );
@@ -688,27 +638,13 @@ mod tests {
             "9007199254740992",
             "",
         ] {
-            let tags = replace_not_before(value);
-            let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+            let tags: &[&[&str]] = &[D, &["not_before", value], G];
             assert_eq!(
-                parse_instruction(&instruction(&tags, "c"), 5),
+                parse_instruction(&instruction(tags, "c"), 5),
                 Err(MALFORMED_NOT_BEFORE),
                 "{value:?}"
             );
         }
-    }
-
-    fn replace_not_before(value: &str) -> Vec<Vec<&str>> {
-        ACTIVE
-            .iter()
-            .map(|tag| {
-                if tag[0] == "not_before" {
-                    vec!["not_before", value]
-                } else {
-                    tag.to_vec()
-                }
-            })
-            .collect()
     }
 
     /// An instruction from `author` whose content is `plaintext`.

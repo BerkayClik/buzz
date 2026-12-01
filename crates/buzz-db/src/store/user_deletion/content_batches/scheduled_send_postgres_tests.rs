@@ -2,7 +2,7 @@ use super::private_state_postgres_tests::InterruptAfterCommit;
 use super::scrub_postgres_tests::{options, setup};
 use super::*;
 use crate::scheduled_send::{
-    ActiveSchedule, InstructionOutcome, PendingSchedule, ScheduleInstruction, ScheduleState,
+    ActiveSchedule, InstructionOutcome, PendingSchedule, ScheduleInstruction,
 };
 use crate::{user_deletion::ExecutionMode, CommunityId, Db};
 use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
@@ -24,7 +24,7 @@ async fn schedule(db: &Db, community: CommunityId, author: &Keys, relay: Option<
         generation: 1,
         active: Some(ActiveSchedule {
             not_before: NOT_BEFORE,
-            channel_tag: [1; 32],
+            channel_id: Uuid::nil(),
             owner: None,
         }),
         nip_fi: None,
@@ -51,15 +51,7 @@ async fn schedule(db: &Db, community: CommunityId, author: &Keys, relay: Option<
         generation: 1,
     };
     assert!(db
-        .end_schedule(
-            community,
-            &pending,
-            ScheduleState::Missed,
-            None,
-            &status,
-            100,
-            NOT_BEFORE + 901,
-        )
+        .end_schedule(community, &pending, None, &status, 100, NOT_BEFORE + 901)
         .await
         .unwrap());
 }

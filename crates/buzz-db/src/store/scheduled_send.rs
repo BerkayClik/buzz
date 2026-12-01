@@ -1,17 +1,16 @@
 //! NIP-SL schedule state: one `scheduled_sends` row per schedule address.
 //!
-//! Every state change is a conditional update of that row inside a
-//! community-admitted transaction, so relay processes sharing the database
-//! need no lock and no in-memory state: whichever change lands first wins and
-//! the others find nothing to change. The instruction and status events live
-//! in `events`; an instruction that is replaced or erased is deleted, never
-//! soft-deleted, so its copy of the message does not stay in storage.
+//! Every writer goes through community admission, and every state change is a
+//! conditional update of one row. Per-author writes serialize on a transaction
+//! advisory lock for pending quota and ended-instruction retention. The
+//! instruction and status events live in `events`; an instruction that is
+//! replaced or erased is deleted, never soft-deleted, so its copy of the
+//! message does not stay in storage.
 
 use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
 use buzz_core::CommunityId;
 use chrono::DateTime;
 use nostr::Event;
-use sha2::{Digest as _, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -19,61 +18,13 @@ use crate::error::{DbError, Result};
 use crate::observability::WriterOperation;
 use crate::{AdmittedTx, Db};
 
-/// Racing writers of one address retry this many times before the write fails.
-const WRITE_ATTEMPTS: usize = 8;
-
-/// The state of a schedule.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ScheduleState {
-    /// Waiting for its release time.
-    Pending,
-    /// Released: the message is stored.
-    Sent,
-    /// A release check refused it for good.
-    Failed,
-    /// The release window passed.
-    Missed,
-    /// The relay cancelled it.
-    Cancelled,
-    /// Its author cancelled it.
-    AuthorCancelled,
-}
-
-impl ScheduleState {
-    /// The stored and wire spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Sent => "sent",
-            Self::Failed => "failed",
-            Self::Missed => "missed",
-            Self::Cancelled => "cancelled",
-            Self::AuthorCancelled => "author_cancelled",
-        }
-    }
-
-    fn parse(value: &str) -> Result<Self> {
-        match value {
-            "pending" => Ok(Self::Pending),
-            "sent" => Ok(Self::Sent),
-            "failed" => Ok(Self::Failed),
-            "missed" => Ok(Self::Missed),
-            "cancelled" => Ok(Self::Cancelled),
-            "author_cancelled" => Ok(Self::AuthorCancelled),
-            _ => Err(DbError::InvalidData(format!(
-                "unknown schedule state {value}"
-            ))),
-        }
-    }
-}
-
 /// The stored head of one schedule address.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduleHead {
     /// Generation of the stored instruction.
     pub generation: i64,
-    /// Current state.
-    pub state: ScheduleState,
+    /// Current state (`pending`, `sent`, `failed`, `missed`, `cancelled`, or `author_cancelled`).
+    pub state: String,
     /// ID of the instruction that set this generation.
     pub instruction_id: Vec<u8>,
     /// That instruction's `created_at`.
@@ -127,8 +78,8 @@ pub struct ScheduleInstruction<'a> {
 pub struct ActiveSchedule {
     /// Release time, seconds.
     pub not_before: i64,
-    /// Keyed hash of the channel the message is addressed to.
-    pub channel_tag: [u8; 32],
+    /// Channel the message is addressed to.
+    pub channel_id: Uuid,
     /// The owner verified for an agent author at acceptance, if any.
     pub owner: Option<[u8; 32]>,
 }
@@ -190,7 +141,7 @@ impl InstructionOutcome {
         };
         if head.instruction_id == event.id.as_bytes() {
             Some(Self::Duplicate)
-        } else if head.state != ScheduleState::Pending {
+        } else if head.state != "pending" {
             Some(Self::Ended)
         } else if generation != head.generation + 1 {
             Some(Self::StaleGeneration)
@@ -258,7 +209,7 @@ fn timestamp(secs: i64) -> Result<DateTime<chrono::Utc>> {
 fn head_from_row(row: &sqlx::postgres::PgRow) -> Result<ScheduleHead> {
     Ok(ScheduleHead {
         generation: row.try_get("generation")?,
-        state: ScheduleState::parse(row.try_get("state")?)?,
+        state: row.try_get("state")?,
         instruction_id: row.try_get("instruction_id")?,
         instruction_created_at: row.try_get("instruction_created_at")?,
         instruction_stored: row.try_get("instruction_stored")?,
@@ -267,10 +218,6 @@ fn head_from_row(row: &sqlx::postgres::PgRow) -> Result<ScheduleHead> {
 
 /// Sorts before every author key in the due-schedule cursor.
 const NO_AUTHOR: &[u8] = &[];
-
-const HEAD_SQL: &str = "SELECT generation, state, instruction_id, instruction_created_at, \
-     instruction_stored FROM scheduled_sends \
-     WHERE community_id = $1 AND author = $2 AND schedule_id = $3";
 
 /// Delete one stored schedule event by its primary key.
 async fn delete_schedule_event(
@@ -355,25 +302,11 @@ fn replaces(event: &Event, head: &ScheduleHead) -> bool {
             && event.id.as_bytes().as_slice() < head.instruction_id.as_slice())
 }
 
-/// The lowest free pending slot of `author`, or `None` when all are taken.
-async fn free_slot(tx: &mut AdmittedTx, author: &[u8], max_pending: i32) -> Result<Option<i32>> {
-    let used: Vec<i32> = sqlx::query_scalar(
-        "SELECT slot FROM scheduled_sends \
-         WHERE community_id = $1 AND author = $2 AND slot IS NOT NULL",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(author)
-    .fetch_all(tx.conn())
-    .await?;
-    Ok((1..=max_pending).find(|slot| !used.contains(slot)))
-}
-
 /// Keep at most `max` ended instructions of `author`: erase those of the
 /// schedules that ended earliest. Their addresses stay closed.
 ///
-/// Ends that commit in separate transactions at the same moment do not see
-/// each other, so the count can pass `max` by their number until the next
-/// schedule of the author ends.
+/// Callers MUST hold [`lock_author_schedules`] so concurrent ends cannot exceed
+/// `max`.
 async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -> Result<()> {
     let erased = sqlx::query(
         "UPDATE scheduled_sends SET instruction_stored = false \
@@ -392,59 +325,34 @@ async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -
     delete_instruction_rows(tx, &erased).await
 }
 
-fn advisory_lock_key(domain: &[u8], parts: &[&[u8]]) -> i64 {
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    for part in parts {
-        hasher.update(part);
-    }
-    let digest = hasher.finalize();
-    i64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
-}
-
-/// Transaction-scoped advisory lock key for serializing per-issuer disconnect
-/// record capacity enforcement in `record_nip_fi_disconnect_and_cancel`.
-///
 /// Global lock order across all transactions (strictly acyclic):
-///   1. `nip_fi_issuer_lock_key(issuer)` (disconnect only)
-///   2. `nip_fi_lock_key(issuer, pubkey)` (sorted ascending when two pubkeys)
-///   3. community deletion lock via `AdmittedTx` (sorted ascending by community)
-fn nip_fi_issuer_lock_key(issuer: &str) -> i64 {
-    advisory_lock_key(b"buzz_nip_fi_deferred_issuer\0", &[issuer.as_bytes()])
-}
-
-/// Transaction-scoped advisory lock key for serializing NIP-FI deferred-action
-/// acceptance against disconnect commands for `(issuer, pubkey)`.
-fn nip_fi_lock_key(issuer: &str, pubkey: &[u8; 32]) -> i64 {
-    advisory_lock_key(
-        b"buzz_nip_fi_deferred_action\0",
-        &[issuer.as_bytes(), b"\0", pubkey],
-    )
-}
-
-async fn acquire_nip_fi_locks(
+///   1. `lock_nip_fi_issuer(issuer)` — shared on accept, exclusive on disconnect
+///   2. community admission lock via `AdmittedTx` (ascending by community on disconnect)
+///   3. `lock_author_schedules(community, author)` — exclusive on accept and unsent end
+///   4. row locks on `scheduled_sends`
+async fn lock_nip_fi_issuer(
     conn: &mut sqlx::PgConnection,
     issuer: &str,
-    author: &[u8; 32],
-    owner: Option<[u8; 32]>,
+    exclusive: bool,
 ) -> Result<()> {
-    let mut keys = Vec::with_capacity(2);
-    keys.push(nip_fi_lock_key(issuer, author));
-    if let Some(owner) = owner {
-        let owner_key = nip_fi_lock_key(issuer, &owner);
-        if owner_key != keys[0] {
-            keys.push(owner_key);
-        }
-    }
-    keys.sort_unstable();
-    for key in keys {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(key)
-            .execute(&mut *conn)
-            .await?;
-    }
+    let sql = if exclusive {
+        "SELECT pg_advisory_xact_lock(hashtextextended('buzz_nip_fi_deferred:' || $1, 0))"
+    } else {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('buzz_nip_fi_deferred:' || $1, 0))"
+    };
+    sqlx::query(sql).bind(issuer).execute(conn).await?;
+    Ok(())
+}
+
+async fn lock_author_schedules(tx: &mut AdmittedTx, author: &[u8]) -> Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(\
+             hashtextextended('buzz_scheduled_sends:' || $1::text || ':' || encode($2, 'hex'), 0))",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(author)
+    .execute(tx.conn())
+    .await?;
     Ok(())
 }
 
@@ -484,27 +392,33 @@ async fn is_admission_fenced(
     Ok(fenced)
 }
 
-/// One attempt to write `instruction` over the head it read. `None` means a
-/// racing writer changed the address first and the caller reads it again.
+/// Write `instruction` over the locked head of its address.
 async fn write_instruction(
     tx: &mut AdmittedTx,
     instruction: &ScheduleInstruction<'_>,
     now: i64,
-) -> Result<Option<InstructionOutcome>> {
+) -> Result<InstructionOutcome> {
     let community = tx.community();
     let event = instruction.event;
     let author = event.pubkey.to_bytes();
     let id = event.id.as_bytes().as_slice();
     let created_at = event.created_at.as_secs() as i64;
-    let head = sqlx::query(HEAD_SQL)
-        .bind(community.as_uuid())
-        .bind(author.as_slice())
-        .bind(instruction.schedule_id)
-        .fetch_optional(tx.conn())
-        .await?
-        .as_ref()
-        .map(head_from_row)
-        .transpose()?;
+    lock_author_schedules(tx, &author).await?;
+
+    let head = sqlx::query(
+        "SELECT generation, state, instruction_id, instruction_created_at, instruction_stored \
+         FROM scheduled_sends \
+         WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
+         FOR UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(author.as_slice())
+    .bind(instruction.schedule_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .as_ref()
+    .map(head_from_row)
+    .transpose()?;
 
     if let Some(refusal) = InstructionOutcome::decided_by_head(
         head.as_ref(),
@@ -512,20 +426,18 @@ async fn write_instruction(
         instruction.generation,
         instruction.active.is_some(),
     ) {
-        return Ok(Some(refusal));
+        return Ok(refusal);
     }
 
     // NIP-SL check 12 (applies to both active instructions and cancels):
-    // caller (`store_schedule_instruction`) already took the sorted target
-    // advisory locks BEFORE community admission (matching the global lock
-    // order `issuer < target < community`). Refuse if any durable disconnect
-    // record fences the admitting session/request.
+    // caller (`store_schedule_instruction`) holds the shared issuer lock
+    // BEFORE community admission. Refuse if any disconnect record fences it.
     if let Some(fi) = instruction.nip_fi {
         let owner = fi
             .admission_owner
             .or_else(|| instruction.active.and_then(|a| a.owner));
         if is_admission_fenced(tx.conn(), fi, &author, owner).await? {
-            return Ok(Some(InstructionOutcome::Disconnected));
+            return Ok(InstructionOutcome::Disconnected);
         }
     }
 
@@ -536,19 +448,24 @@ async fn write_instruction(
 
     let Some(head) = head else {
         let Some(active) = instruction.active else {
-            return Ok(Some(InstructionOutcome::NoSuchSchedule));
+            return Ok(InstructionOutcome::NoSuchSchedule);
         };
-        let Some(slot) = free_slot(tx, &author, instruction.max_pending).await? else {
-            return Ok(Some(InstructionOutcome::QuotaExceeded));
-        };
-        // A conflict on the address or on the slot inserts nothing: another
-        // instruction for this author landed first.
-        let inserted = sqlx::query(
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scheduled_sends \
+             WHERE community_id = $1 AND author = $2 AND state = 'pending'",
+        )
+        .bind(community.as_uuid())
+        .bind(author.as_slice())
+        .fetch_one(tx.conn())
+        .await?;
+        if pending >= i64::from(instruction.max_pending) {
+            return Ok(InstructionOutcome::QuotaExceeded);
+        }
+        sqlx::query(
             "INSERT INTO scheduled_sends (community_id, author, schedule_id, generation, state, \
                  not_before, instruction_id, instruction_created_at, instruction_stored, \
-                 channel_tag, issuer, iat_secs, iat_nanos, owner, slot) \
-             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12) \
-             ON CONFLICT DO NOTHING",
+                 channel_id, issuer, iat_secs, iat_nanos, owner) \
+             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11)",
         )
         .bind(community.as_uuid())
         .bind(author.as_slice())
@@ -556,27 +473,22 @@ async fn write_instruction(
         .bind(active.not_before)
         .bind(id)
         .bind(created_at)
-        .bind(active.channel_tag.as_slice())
+        .bind(active.channel_id)
         .bind(issuer)
         .bind(iat_secs)
         .bind(iat_nanos)
         .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
-        .bind(slot)
         .execute(tx.conn())
-        .await?
-        .rows_affected();
-        if inserted == 0 {
-            return Ok(None);
-        }
+        .await?;
         insert_schedule_event(tx, event).await?;
-        return Ok(Some(InstructionOutcome::Stored));
+        return Ok(InstructionOutcome::Stored);
     };
 
-    // The update applies only to the head this attempt read, still pending.
+    // Row is locked FOR UPDATE and verified pending at `head.generation`.
     let replaced = match instruction.active {
         Some(active) => sqlx::query(
             "UPDATE scheduled_sends SET generation = $5, not_before = $6, instruction_id = $7, \
-                 instruction_created_at = $8, channel_tag = $9, issuer = $10, iat_secs = $11, \
+                 instruction_created_at = $8, channel_id = $9, issuer = $10, iat_secs = $11, \
                  iat_nanos = $12, owner = $13, claimed_until = NULL \
              WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
                AND state = 'pending' AND generation = $4",
@@ -589,15 +501,15 @@ async fn write_instruction(
         .bind(active.not_before)
         .bind(id)
         .bind(created_at)
-        .bind(active.channel_tag.as_slice())
+        .bind(active.channel_id)
         .bind(issuer)
         .bind(iat_secs)
         .bind(iat_nanos)
         .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice)),
         None => sqlx::query(
             "UPDATE scheduled_sends SET generation = $5, state = 'author_cancelled', \
-                 instruction_id = $6, instruction_created_at = $7, channel_tag = NULL, \
-                 slot = NULL, ended_at = $8 \
+                 instruction_id = $6, instruction_created_at = $7, channel_id = NULL, \
+                 ended_at = $8 \
              WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
                AND state = 'pending' AND generation = $4",
         )
@@ -613,8 +525,10 @@ async fn write_instruction(
     .execute(tx.conn())
     .await?
     .rows_affected();
-    if replaced == 0 {
-        return Ok(None);
+    if replaced != 1 {
+        return Err(DbError::InvalidData(
+            "locked schedule row did not update".to_string(),
+        ));
     }
     delete_schedule_event(
         tx,
@@ -627,26 +541,24 @@ async fn write_instruction(
     if instruction.active.is_none() {
         trim_ended_instructions(tx, &author, instruction.max_pending).await?;
     }
-    Ok(Some(InstructionOutcome::Stored))
+    Ok(InstructionOutcome::Stored)
 }
 
-/// End a pending generation and return its instruction's key, or `None` when
-/// the schedule is no longer pending at that generation.
-#[allow(clippy::too_many_arguments)]
+/// End a pending generation and store its status, returning `false` when the
+/// schedule is no longer pending at that generation.
 async fn end_pending(
     tx: &mut AdmittedTx,
     schedule: &PendingSchedule<'_>,
-    state: ScheduleState,
+    state: &str,
     reason: Option<&str>,
-    message_id: Option<&[u8]>,
     status: &Event,
     keep_instruction: bool,
     now: i64,
 ) -> Result<bool> {
     let ended = sqlx::query(
-        "UPDATE scheduled_sends SET state = $5, reason = $6, message_id = $7, slot = NULL, \
-             channel_tag = NULL, ended_at = $8, status_id = $9, status_created_at = $10, \
-             instruction_stored = $11 \
+        "UPDATE scheduled_sends SET state = $5, reason = $6, channel_id = NULL, \
+             ended_at = $7, status_id = $8, status_created_at = $9, \
+             instruction_stored = $10 \
          WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
            AND state = 'pending' AND generation = $4 \
          RETURNING instruction_id, instruction_created_at",
@@ -655,9 +567,8 @@ async fn end_pending(
     .bind(schedule.author)
     .bind(schedule.schedule_id)
     .bind(schedule.generation)
-    .bind(state.as_str())
+    .bind(state)
     .bind(reason)
-    .bind(message_id)
     .bind(now)
     .bind(status.id.as_bytes().as_slice())
     .bind(status.created_at.as_secs() as i64)
@@ -686,49 +597,93 @@ async fn end_pending(
 pub enum CancelTarget<'a> {
     /// Those a key authored and those of the agents it owns.
     Pubkey(&'a [u8]),
-    /// Those addressed to the channel with this keyed hash.
-    Channel(&'a [u8; 32]),
+    /// Those addressed to this channel.
+    Channel(Uuid),
+    /// Those admitted under `issuer` for `target` (or its agents) within `revoke_through`.
+    NipFiDisconnect {
+        /// Issuer that issued the disconnect command.
+        issuer: &'a str,
+        /// Target key (author or owner).
+        target: &'a [u8; 32],
+        /// Optional `iat` cutoff in seconds (`None` = whole key).
+        revoke_through: Option<i64>,
+    },
 }
 
 /// Cancel the pending schedules `target` selects, in the caller's transaction,
 /// and erase their instructions. Returns how many were cancelled. Their
 /// statuses are stored later ([`Db::schedules_awaiting_status`]).
 ///
-/// Call it in the transaction that records the ban or the deletion, so that
-/// the cancellation and its cause are one change.
+/// Call it in the transaction that records the ban, disconnect, or channel
+/// deletion, so that the cancellation and its cause are one change.
 pub async fn cancel_schedules_in_transaction(
     tx: &mut AdmittedTx,
     target: CancelTarget<'_>,
     reason: &str,
     now: i64,
 ) -> Result<u64> {
-    const BY_PUBKEY: &str = "UPDATE scheduled_sends \
-         SET state = 'cancelled', reason = $3, slot = NULL, \
-             channel_tag = NULL, ended_at = $4, instruction_stored = false \
-         WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
-         RETURNING instruction_id, instruction_created_at";
-    const BY_CHANNEL: &str = "UPDATE scheduled_sends \
-         SET state = 'cancelled', reason = $3, slot = NULL, \
-             channel_tag = NULL, ended_at = $4, instruction_stored = false \
-         WHERE community_id = $1 AND state = 'pending' AND channel_tag = $2 \
-         RETURNING instruction_id, instruction_created_at";
-    let (statement, key): (&'static str, &[u8]) = match target {
-        CancelTarget::Pubkey(pubkey) => (BY_PUBKEY, pubkey),
-        CancelTarget::Channel(tag) => (BY_CHANNEL, tag.as_slice()),
+    let community = tx.community().as_uuid();
+    let cancelled = match target {
+        CancelTarget::Pubkey(pubkey) => {
+            sqlx::query(
+                "UPDATE scheduled_sends \
+             SET state = 'cancelled', reason = $3, channel_id = NULL, \
+                 ended_at = $4, instruction_stored = false \
+             WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
+             RETURNING instruction_id, instruction_created_at",
+            )
+            .bind(community)
+            .bind(pubkey)
+            .bind(reason)
+            .bind(now)
+            .fetch_all(tx.conn())
+            .await?
+        }
+        CancelTarget::Channel(channel_id) => {
+            sqlx::query(
+                "UPDATE scheduled_sends \
+             SET state = 'cancelled', reason = $3, channel_id = NULL, \
+                 ended_at = $4, instruction_stored = false \
+             WHERE community_id = $1 AND state = 'pending' AND channel_id = $2 \
+             RETURNING instruction_id, instruction_created_at",
+            )
+            .bind(community)
+            .bind(channel_id)
+            .bind(reason)
+            .bind(now)
+            .fetch_all(tx.conn())
+            .await?
+        }
+        CancelTarget::NipFiDisconnect {
+            issuer,
+            target,
+            revoke_through,
+        } => {
+            sqlx::query(
+                "UPDATE scheduled_sends \
+             SET state = 'cancelled', reason = $5, channel_id = NULL, \
+                 ended_at = $6, instruction_stored = false \
+             WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
+               AND (author = $3 OR owner = $3) \
+               AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0)) \
+             RETURNING instruction_id, instruction_created_at",
+            )
+            .bind(community)
+            .bind(issuer)
+            .bind(target.as_slice())
+            .bind(revoke_through)
+            .bind(reason)
+            .bind(now)
+            .fetch_all(tx.conn())
+            .await?
+        }
     };
-    let cancelled = sqlx::query(statement)
-        .bind(tx.community().as_uuid())
-        .bind(key)
-        .bind(reason)
-        .bind(now)
-        .fetch_all(tx.conn())
-        .await?;
     delete_instruction_rows(tx, &cancelled).await?;
     Ok(cancelled.len() as u64)
 }
 
 /// End a pending generation as sent, in the transaction that stores its
-/// message: record the message, store `status` and erase the instruction.
+/// message: store `status` and erase the instruction.
 ///
 /// Returns `false` when the schedule is no longer pending at that generation
 /// (it was cancelled, replaced or already released). The caller must then roll
@@ -736,21 +691,10 @@ pub async fn cancel_schedules_in_transaction(
 pub async fn mark_schedule_sent_in_transaction(
     tx: &mut AdmittedTx,
     schedule: &PendingSchedule<'_>,
-    message_id: &[u8],
     status: &Event,
     now: i64,
 ) -> Result<bool> {
-    end_pending(
-        tx,
-        schedule,
-        ScheduleState::Sent,
-        None,
-        Some(message_id),
-        status,
-        false,
-        now,
-    )
-    .await
+    end_pending(tx, schedule, "sent", None, status, false, now).await
 }
 
 /// Remove what the retention periods no longer keep in one community: the
@@ -807,15 +751,19 @@ impl Db {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Authorization)
                 .await?;
-        sqlx::query(HEAD_SQL)
-            .bind(community.as_uuid())
-            .bind(author)
-            .bind(schedule_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .as_ref()
-            .map(head_from_row)
-            .transpose()
+        sqlx::query(
+            "SELECT generation, state, instruction_id, instruction_created_at, \
+                    instruction_stored FROM scheduled_sends \
+             WHERE community_id = $1 AND author = $2 AND schedule_id = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(author)
+        .bind(schedule_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(head_from_row)
+        .transpose()
     }
 
     /// Store a validated instruction at its address, in one transaction with
@@ -831,42 +779,28 @@ impl Db {
         instruction: &ScheduleInstruction<'_>,
         now: i64,
     ) -> Result<InstructionOutcome> {
-        let author = instruction.event.pubkey.to_bytes();
-        let deletion_store = crate::store::deletion::DeletionStore::new(self.pool.clone());
-        for _ in 0..WRITE_ATTEMPTS {
-            let mut tx = if let Some(fi) = instruction.nip_fi {
-                // Global lock order: target advisory lock(s) BEFORE community
-                // admission lock, preventing any cycle with concurrent
-                // disconnect + queued exclusive community deletion.
-                let connection =
-                    crate::observability::acquire_writer(&self.pool, WriterOperation::EventWrite)
-                        .await?;
-                let mut raw_tx = sqlx::Transaction::begin(connection, None).await?;
-                let owner = fi
-                    .admission_owner
-                    .or_else(|| instruction.active.and_then(|a| a.owner));
-                acquire_nip_fi_locks(&mut raw_tx, fi.issuer, &author, owner).await?;
-                AdmittedTx::admit(raw_tx, &deletion_store, community).await?
-            } else {
-                crate::begin_community_event_write_transaction(
-                    &self.pool,
-                    community,
-                    WriterOperation::EventWrite,
-                )
-                .await?
-            };
-            match write_instruction(&mut tx, instruction, now).await? {
-                Some(InstructionOutcome::Stored) => {
-                    tx.commit().await?;
-                    return Ok(InstructionOutcome::Stored);
-                }
-                Some(outcome) => return Ok(outcome),
-                None => {}
-            }
+        let mut tx = if let Some(fi) = instruction.nip_fi {
+            // Global lock order: shared issuer lock BEFORE community admission.
+            let connection =
+                crate::observability::acquire_writer(&self.pool, WriterOperation::EventWrite)
+                    .await?;
+            let mut raw_tx = sqlx::Transaction::begin(connection, None).await?;
+            lock_nip_fi_issuer(&mut raw_tx, fi.issuer, false).await?;
+            let deletion_store = crate::store::deletion::DeletionStore::new(self.pool.clone());
+            AdmittedTx::admit(raw_tx, &deletion_store, community).await?
+        } else {
+            crate::begin_community_event_write_transaction(
+                &self.pool,
+                community,
+                WriterOperation::EventWrite,
+            )
+            .await?
+        };
+        let outcome = write_instruction(&mut tx, instruction, now).await?;
+        if outcome == InstructionOutcome::Stored {
+            tx.commit().await?;
         }
-        Err(DbError::InvalidData(
-            "schedule address kept changing under the write".to_string(),
-        ))
+        Ok(outcome)
     }
 
     /// Pending schedules whose release time is at or before `now` and that
@@ -982,35 +916,29 @@ impl Db {
         Ok(cancelled)
     }
 
-    /// End a pending generation as failed or missed and store `status`, in one
-    /// transaction. The instruction stays readable until the text retention
-    /// passes or the author holds more than `max_pending` ended
-    /// instructions. Returns `false` when the schedule is no longer pending
-    /// at that generation.
-    #[allow(clippy::too_many_arguments)]
+    /// End a pending generation as `failed` (when `reason` is `Some`) or
+    /// `missed` (when `None`) and store `status`, in one transaction. The
+    /// instruction stays readable until text retention passes or the author
+    /// holds more than `max_pending` ended instructions. Returns `false` when
+    /// the schedule is no longer pending at that generation.
     pub async fn end_schedule(
         &self,
         community: CommunityId,
         schedule: &PendingSchedule<'_>,
-        state: ScheduleState,
         reason: Option<&str>,
         status: &Event,
         max_pending: i32,
         now: i64,
     ) -> Result<bool> {
-        if !matches!(state, ScheduleState::Failed | ScheduleState::Missed) {
-            return Err(DbError::InvalidData(format!(
-                "a release cannot end a schedule as {}",
-                state.as_str()
-            )));
-        }
+        let state = if reason.is_some() { "failed" } else { "missed" };
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
             community,
             WriterOperation::EventWrite,
         )
         .await?;
-        let ended = end_pending(&mut tx, schedule, state, reason, None, status, true, now).await?;
+        lock_author_schedules(&mut tx, schedule.author).await?;
+        let ended = end_pending(&mut tx, schedule, state, reason, status, true, now).await?;
         if ended {
             trim_ended_instructions(&mut tx, schedule.author, max_pending).await?;
             tx.commit().await?;
@@ -1122,18 +1050,10 @@ impl Db {
             crate::observability::acquire_writer(&self.pool, WriterOperation::EventWrite).await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
 
-        // Global lock order: issuer capacity lock -> target lock -> community locks.
-        // Serializes per-issuer COUNT/INSERT capacity enforcement across concurrent
-        // disconnects for distinct targets while preventing lock cycles with
-        // acceptance + community deletion.
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(nip_fi_issuer_lock_key(issuer))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(nip_fi_lock_key(issuer, target_pubkey))
-            .execute(&mut *tx)
-            .await?;
+        // Global lock order: exclusive issuer lock -> sorted community locks.
+        // Serializes per-issuer capacity enforcement and concurrent accepts
+        // for this issuer without lock cycles.
+        lock_nip_fi_issuer(&mut tx, issuer, true).await?;
 
         // Sample `recorded_at` from the durable storage clock inside the tx.
         let (recorded_at_secs, recorded_at_nanos) = storage_clock_now_on(&mut tx).await?;
@@ -1260,24 +1180,18 @@ impl Db {
                     continue;
                 }
             };
-            let cancelled = sqlx::query(
-                "UPDATE scheduled_sends \
-                 SET state = 'cancelled', reason = 'disconnected', channel_tag = NULL, \
-                     slot = NULL, ended_at = $5, instruction_stored = false \
-                 WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
-                   AND (author = $3 OR owner = $3) \
-                   AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0)) \
-                 RETURNING instruction_id, instruction_created_at",
+            let cancelled = cancel_schedules_in_transaction(
+                &mut admitted,
+                CancelTarget::NipFiDisconnect {
+                    issuer,
+                    target: target_pubkey,
+                    revoke_through,
+                },
+                "disconnected",
+                recorded_at_secs,
             )
-            .bind(community_uuid)
-            .bind(issuer)
-            .bind(target_pubkey.as_slice())
-            .bind(revoke_through)
-            .bind(recorded_at_secs)
-            .fetch_all(admitted.conn())
             .await?;
-            delete_instruction_rows(&mut admitted, &cancelled).await?;
-            total_cancelled += cancelled.len() as u64;
+            total_cancelled += cancelled;
             tx = admitted.into_transaction();
         }
 

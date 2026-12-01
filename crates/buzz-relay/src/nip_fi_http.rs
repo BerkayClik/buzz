@@ -409,6 +409,23 @@ impl<X> NipFiAdmission<X> {
     }
 }
 
+/// Sample the durable storage clock (`T0`) for NIP-FI §Deferred actions, or
+/// return `Ok(None)` when deferred actions are disabled. Fails closed with
+/// `AuthorizationUnavailable` if the storage clock cannot be read.
+pub(crate) async fn sample_deferred_admission_time(
+    state: &crate::state::AppState,
+) -> Result<Option<(i64, i32)>, DenialClass> {
+    if !state.config.nip_fi.deferred_actions_enabled {
+        return Ok(None);
+    }
+    state
+        .db
+        .storage_clock_now()
+        .await
+        .map(Some)
+        .map_err(|_| DenialClass::AuthorizationUnavailable)
+}
+
 // ── Main admission function ───────────────────────────────────────────────────
 
 /// Run the full NIP-FI admission sequence for one HTTP request.
@@ -521,21 +538,19 @@ where
     let community = resolve_for_admission(communities, headers).await;
     // NIP-FI §Deferred actions: read the admission's time from the durable
     // storage clock no later than the deny-set check.
-    let admission_time =
-        if let Some(st) = owner_state.filter(|s| s.config.nip_fi.deferred_actions_enabled) {
-            match st.db.storage_clock_now().await {
-                Ok(t) => Some(t),
-                Err(_) => {
-                    slot.attempt(AuthMethod::NipFi, None, false);
-                    slot.finish(AuthResult::Denied(
-                        crate::access::AuthReason::AuthorizationUnavailable,
-                    ));
-                    return Err(http_denial(DenialClass::AuthorizationUnavailable));
-                }
+    let admission_time = match owner_state {
+        Some(st) => match sample_deferred_admission_time(st).await {
+            Ok(t) => t,
+            Err(class) => {
+                slot.attempt(AuthMethod::NipFi, None, false);
+                slot.finish(AuthResult::Denied(
+                    crate::access::AuthReason::AuthorizationUnavailable,
+                ));
+                return Err(http_denial(class));
             }
-        } else {
-            None
-        };
+        },
+        None => None,
+    };
     // Every denial names the verified NIP-98 key, as shadow's does.
     let signed = std::cell::Cell::new(None);
     let extract_nip98 = || {

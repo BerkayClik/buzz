@@ -10535,7 +10535,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 generation: 1,
                 active: Some(ActiveSchedule {
                     not_before: 1_900_000_000,
-                    channel_tag: [1; 32],
+                    channel_id: Uuid::nil(),
                     owner: None,
                 }),
                 nip_fi: None,

@@ -13,25 +13,19 @@ use std::time::Duration;
 
 use buzz_auth::LimitType;
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::scheduled_send::{CancelTarget, DueSchedule, PendingSchedule, ScheduleState};
+use buzz_db::scheduled_send::{CancelTarget, DueSchedule, PendingSchedule};
 use buzz_db::DbError;
-use buzz_feature_flags::BooleanFlag;
 use nostr::{Event, PublicKey};
 use tracing::{error, warn};
 use uuid::Uuid;
 
 use super::ingest::{BanRefusal, ChannelWrite, IngestError};
 use super::scheduled_send::{
-    channel_tag, deliver, enabled, open_scheduled_message, parse_instruction, status_event,
-    verify_scheduled_message_owner, Form, Instruction, Limits, Outcome,
+    deliver, is_enabled, open_scheduled_message, parse_instruction, status_event,
+    verify_scheduled_message_owner, Form, Instruction, Outcome, MAX_CONTENT_LEN, MAX_PENDING,
+    RELEASE_WINDOW, STATUS_RETENTION, TEXT_RETENTION,
 };
 use crate::state::AppState;
-
-/// Per-community switch for releasing schedules. While it is off the relay
-/// sends nothing, and a schedule that passes its release window ends as
-/// missed.
-pub const RELEASING_FLAG: BooleanFlag =
-    BooleanFlag::new("buzz.relay.scheduled-sends.releasing", false);
 
 /// Time between passes over the due schedules.
 const PASS_EVERY: Duration = Duration::from_secs(1);
@@ -111,7 +105,6 @@ pub(crate) async fn store(
     let sent = buzz_db::scheduled_send::mark_schedule_sent_in_transaction(
         &mut tx,
         &release.schedule,
-        message.id.as_bytes(),
         release.status,
         release.now,
     )
@@ -120,10 +113,7 @@ pub(crate) async fn store(
     if !sent {
         return Ok(None);
     }
-    super::media_access::record_media_publications_in_transaction(tenant, state, &mut tx, message)
-        .await?;
     tx.commit().await.map_err(internal)?;
-    super::media_access::record_media_publications_shadow(tenant, state, message).await;
     Ok(Some((stored, inserted, snapshots)))
 }
 
@@ -153,10 +143,10 @@ async fn run_pass(
     release_due(state, clock).await?;
     publish_cancellations(state, clock()).await?;
     if retention {
-        let (limits, now) = (Limits::RECOMMENDED, clock());
+        let now = clock();
         state
             .db
-            .expire_schedules(now - limits.text_retention, now - limits.status_retention)
+            .expire_schedules(now - TEXT_RETENTION, now - STATUS_RETENTION)
             .await?;
     }
     Ok(())
@@ -245,7 +235,7 @@ fn status(
         schedule.generation,
         outcome,
         now.max(0) as u64,
-        Limits::RECOMMENDED.status_retention,
+        STATUS_RETENTION,
     )
     .map_err(|e| format!("status signing failed: {e}"))
 }
@@ -259,9 +249,9 @@ async fn end_unsent(
     reason: Option<&str>,
     now: i64,
 ) -> Result<(), String> {
-    let (ended, outcome) = match reason {
-        Some(reason) => (ScheduleState::Failed, Outcome::Failed(reason)),
-        None => (ScheduleState::Missed, Outcome::Missed),
+    let (label, outcome) = match reason {
+        Some(reason) => ("failed", Outcome::Failed(reason)),
+        None => ("missed", Outcome::Missed),
     };
     let status = status(state, schedule, outcome, now)?;
     let applied = state
@@ -269,17 +259,16 @@ async fn end_unsent(
         .end_schedule(
             tenant.community(),
             schedule,
-            ended,
             reason,
             &status,
-            Limits::RECOMMENDED.max_pending,
+            MAX_PENDING,
             now,
         )
         .await
         .map_err(db_err)?;
     if applied {
         deliver(tenant, state, &status).await;
-        count(ended.as_str());
+        count(label);
     }
     Ok(())
 }
@@ -291,7 +280,6 @@ pub(super) async fn release(
     due: &DueSchedule,
     now: i64,
 ) -> Result<(), String> {
-    let limits = Limits::RECOMMENDED;
     let community = due.community_id;
     let tenant = TenantContext::resolved(community, due.host.clone());
     let schedule = PendingSchedule {
@@ -299,16 +287,16 @@ pub(super) async fn release(
         schedule_id: &due.schedule_id,
         generation: due.generation,
     };
-    // The window closes whether or not the community is releasing.
-    if now > due.not_before + limits.release_window {
+    // The window closes whether or not the community is enabled.
+    if now > due.not_before + RELEASE_WINDOW {
         return end_unsent(state, &tenant, &schedule, None, now).await;
     }
-    if !enabled(state, RELEASING_FLAG, community) {
+    if !is_enabled(state, community) {
         return Ok(());
     }
     // No hold outlasts the window, so a schedule is missed when it closes.
     let retry_in = (now - due.not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end());
-    let held_until = (now + retry_in).min(due.not_before + limits.release_window + 1);
+    let held_until = (now + retry_in).min(due.not_before + RELEASE_WINDOW + 1);
     if !state
         .db
         .claim_schedule(community, &schedule, now, held_until)
@@ -327,7 +315,7 @@ pub(super) async fn release(
     let Ok(Instruction {
         form: Form::Active { not_before },
         ..
-    }) = parse_instruction(&instruction.event, limits.max_content_len)
+    }) = parse_instruction(&instruction.event, MAX_CONTENT_LEN)
     else {
         return Err("the stored instruction is not an active one".into());
     };
@@ -335,8 +323,7 @@ pub(super) async fn release(
         .map_err(|reason| format!("the instruction does not open: {reason}"))?;
 
     // NIP-SL §Acceptance checks: use the owner stored with the send for
-    // release-time owner ban/timeout checks and inner message `auth` tag
-    // verification against `T`.
+    // release-time ban/timeout checks and inner message `auth` tag checks.
     let due_owner: Option<[u8; 32]> = due
         .owner
         .as_deref()
@@ -347,22 +334,18 @@ pub(super) async fn release(
     if verify_scheduled_message_owner(&message, due_owner_pk, None, not_before as u64).is_err() {
         return end_unsent(state, &tenant, &schedule, Some("rejected"), now).await;
     }
-    if let Some(owner_bytes) = due_owner {
-        let owner_restriction = state
-            .restriction_state_cached(community, &owner_bytes)
+    for key in [Some(due.author.as_slice()), due_owner.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let restriction = state
+            .restriction_state_cached(community, key)
             .await
             .map_err(db_err)?;
-        if owner_restriction.banned {
-            return cancel(
-                state,
-                community,
-                CancelTarget::Pubkey(&owner_bytes),
-                "banned",
-                now,
-            )
-            .await;
+        if restriction.banned {
+            return cancel(state, community, CancelTarget::Pubkey(key), "banned", now).await;
         }
-        if owner_restriction
+        if restriction
             .muted_until
             .is_some_and(|until| until > chrono::Utc::now())
         {
@@ -439,25 +422,29 @@ pub(super) async fn release(
         // A cancel or a replacement landed first.
         Ok(_) => Ok(()),
         Err(IngestError::Internal(reason)) => Err(reason),
-        Err(IngestError::Ban {
-            refusal: BanRefusal::Unavailable,
-            ..
-        }) => Err("restriction state unavailable".into()),
-        Err(IngestError::Ban { .. }) => {
-            cancel(
-                state,
-                community,
-                CancelTarget::Pubkey(&due.author),
-                "banned",
-                now,
-            )
-            .await
-        }
+        Err(IngestError::Ban { refusal, .. }) => match refusal {
+            BanRefusal::Unavailable => Err("restriction state unavailable".into()),
+            BanRefusal::Banned(_) => {
+                cancel(
+                    state,
+                    community,
+                    CancelTarget::Pubkey(&due.author),
+                    "banned",
+                    now,
+                )
+                .await
+            }
+        },
         Err(_) => match refusal(state, &tenant, &message, channel).await? {
             Refusal::ChannelDeleted => {
-                let tag = channel_tag(state.relay_keypair.secret_key(), channel);
-                let target = CancelTarget::Channel(&tag);
-                cancel(state, community, target, "channel_deleted", now).await
+                cancel(
+                    state,
+                    community,
+                    CancelTarget::Channel(channel),
+                    "channel_deleted",
+                    now,
+                )
+                .await
             }
             Refusal::Failed(reason) => {
                 end_unsent(state, &tenant, &schedule, Some(reason), now).await
@@ -502,16 +489,6 @@ async fn refusal(
 ) -> Result<Refusal, String> {
     let community = tenant.community();
     let author = message.pubkey.to_bytes();
-    let restriction = state
-        .restriction_state_cached(community, &author)
-        .await
-        .map_err(db_err)?;
-    if restriction
-        .muted_until
-        .is_some_and(|until| until > chrono::Utc::now())
-    {
-        return Ok(Refusal::Failed("restricted"));
-    }
     let row = match state
         .db
         .get_channel_for_event_write(community, channel)
