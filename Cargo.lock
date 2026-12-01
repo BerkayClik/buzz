@@ -1713,6 +1713,7 @@ dependencies = [
  "buzz-core",
  "buzz-db",
  "chrono",
+ "futures-util",
  "metrics",
  "metrics-util",
  "serde_json",
