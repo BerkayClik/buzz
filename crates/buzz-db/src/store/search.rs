@@ -549,7 +549,7 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
     // NIP-SL kinds are private. `search_tsv` cannot learn a kind without
     // rewriting `events` (docs/database.md rule 6), so the query excludes them.
     qb.push(format_args!(
-        " AND kind NOT IN ({KIND_SCHEDULE_INSTRUCTION}, {KIND_SCHEDULE_STATUS})"
+        " AND events.kind NOT IN ({KIND_SCHEDULE_INSTRUCTION}, {KIND_SCHEDULE_STATUS})"
     ));
 
     // Channel scope — see `ChannelScope` doc for the four-case mapping. The
