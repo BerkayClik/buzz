@@ -334,9 +334,12 @@ pub(super) async fn release(
     if verify_scheduled_message_owner(&message, due_owner_pk, None, not_before as u64).is_err() {
         return end_unsent(state, &tenant, &schedule, Some("rejected"), now).await;
     }
-    for key in [Some(due.author.as_slice()), due_owner.as_deref()]
-        .into_iter()
-        .flatten()
+    for key in [
+        Some(due.author.as_slice()),
+        due_owner.as_ref().map(<[u8; 32]>::as_slice),
+    ]
+    .into_iter()
+    .flatten()
     {
         let restriction = state
             .restriction_state_cached(community, key)

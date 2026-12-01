@@ -622,7 +622,7 @@ pub async fn cancel_schedules_in_transaction(
     reason: &str,
     now: i64,
 ) -> Result<u64> {
-    let community = tx.community().as_uuid();
+    let community = *tx.community().as_uuid();
     let cancelled = match target {
         CancelTarget::Pubkey(pubkey) => {
             sqlx::query(
