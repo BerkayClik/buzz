@@ -3338,6 +3338,17 @@ impl DeletionStore {
     }
 
     /// Take the shared community deletion lock inside an existing transaction
+    /// and return its classified write-guard state (`Active`,
+    /// `MissingOrTombstoned`, or `Fenced`).
+    pub(crate) async fn guard_transaction_classified(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        community: CommunityId,
+    ) -> Result<CommunityWriteGuard> {
+        check_community_write_guard(tx, community).await
+    }
+
+    /// Take the shared community deletion lock inside an existing transaction
     /// and authorize a final mutation under an already-admitted serving lease.
     ///
     /// The lease is checked in the same transaction as the mutation. During

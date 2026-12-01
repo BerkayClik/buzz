@@ -774,7 +774,7 @@ async fn run_atomic_mutation(
             let target = ctx
                 .target_pubkey
                 .ok_or_else(|| anyhow::anyhow!("ban requires target_pubkey"))?;
-            state
+            let committed = state
                 .db
                 .execute_ban_with_marker(
                     action_id,
@@ -785,7 +785,11 @@ async fn run_atomic_mutation(
                     ctx.reason,
                 )
                 .await
-                .map_err(|e| anyhow::anyhow!("ban failed: {e}"))
+                .map_err(|e| anyhow::anyhow!("ban failed: {e}"))?;
+            if committed {
+                state.notify_scheduled_send_wake(0);
+            }
+            Ok(committed)
         }
         "timeout" => {
             let target = ctx

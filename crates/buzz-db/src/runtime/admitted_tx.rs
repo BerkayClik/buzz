@@ -121,10 +121,13 @@ impl AdmittedTx {
     /// (`quiescing`/`fenced`) communities.
     pub(crate) async fn try_admit(
         mut tx: Transaction<'static, Postgres>,
-        _store: &DeletionStore,
+        store: &DeletionStore,
         community: CommunityId,
     ) -> Result<AdmitAttempt> {
-        match crate::store::deletion::check_community_write_guard(&mut tx, community).await? {
+        match store
+            .guard_transaction_classified(&mut tx, community)
+            .await?
+        {
             crate::store::deletion::CommunityWriteGuard::Active => {
                 Ok(AdmitAttempt::Admitted(Self {
                     tx,

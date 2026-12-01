@@ -178,7 +178,13 @@ async fn disconnect_with_capacity(
                     )
                     .await
                 {
-                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded { .. }) => {}
+                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded {
+                        cancelled,
+                    }) => {
+                        if cancelled > 0 {
+                            state.notify_scheduled_send_wake(0);
+                        }
+                    }
                     Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {
                         metrics::counter!(
                             "buzz_nip_fi_deferred_disconnect_failures_total",

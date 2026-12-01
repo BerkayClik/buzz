@@ -1026,6 +1026,53 @@ impl Db {
             .collect()
     }
 
+    /// Earliest Unix timestamp (seconds) after which scheduled-send work may
+    /// become actionable, or `None` when no active community has future pending
+    /// sends, overdue claimed retries, or unpublished cancellations.
+    ///
+    /// Uses `idx_scheduled_sends_work (state, status_id, not_before)` for
+    /// single-seek future lookup (`ORDER BY s.not_before ASC LIMIT 1`) rather
+    /// than scanning all pending rows. Overdue unclaimed pending rows
+    /// (`not_before <= now` with no active claim) are deliberately excluded:
+    /// the release leader calls this immediately after `release_due`, so any
+    /// row still unclaimed belongs to a community whose Send Later flag is off
+    /// and is bounded by the leader's backstop sleep instead of hot-spinning.
+    #[datastore_span(name = "next_schedule_wake_at", system = "postgresql")]
+    pub async fn next_schedule_wake_at(&self, now: i64) -> Result<Option<i64>> {
+        let mut conn =
+            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        let next: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(wake_at) FROM ( \
+                (SELECT CASE \
+                    WHEN s.claimed_until IS NULL OR s.claimed_until <= $1 THEN $1 \
+                    ELSE s.claimed_until \
+                 END AS wake_at \
+                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
+                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
+                   AND s.state = 'cancelled' AND s.status_id IS NULL \
+                 ORDER BY 1 ASC LIMIT 1) \
+                UNION ALL \
+                (SELECT s.not_before AS wake_at \
+                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
+                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
+                   AND s.state = 'pending' AND s.status_id IS NULL \
+                   AND s.not_before > $1 \
+                 ORDER BY s.not_before ASC LIMIT 1) \
+                UNION ALL \
+                (SELECT MIN(s.claimed_until) AS wake_at \
+                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
+                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
+                   AND s.state = 'pending' AND s.status_id IS NULL \
+                   AND s.not_before <= $1 \
+                   AND s.claimed_until > $1) \
+             ) AS candidates",
+        )
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(next)
+    }
+
     /// Claim an unpublished cancellation row until `until` so only one relay
     /// process signs and stores its `kind:30361` status at a time.
     #[datastore_span(name = "claim_cancellation_status", system = "postgresql")]

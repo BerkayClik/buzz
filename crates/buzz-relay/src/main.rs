@@ -1370,6 +1370,12 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // this process meets Send Later's process-level prerequisites (configured
     // NIP-11 self key and NIP-FI deferred actions when NIP-FI evaluates).
     if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
+        let pubsub_for_scheduled_wake = Arc::clone(&state.pubsub);
+        tokio::spawn(async move {
+            pubsub_for_scheduled_wake
+                .run_scheduled_send_wake_subscriber()
+                .await
+        });
         tokio::spawn(buzz_relay::handlers::scheduled_release::run(Arc::clone(
             &state,
         )));

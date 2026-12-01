@@ -1387,3 +1387,128 @@ async fn withdraw_all_pending_schedules_cancels_as_withdrawn_and_flags_fenced() 
     assert_eq!(second.remaining_pending, 0);
     assert_eq!(second.awaiting_status, 3);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn next_schedule_wake_at_tracks_horizon_retries_and_cancellations() {
+    let admin_url = crate::test_support::database_url();
+    let (pool, _scratch) =
+        crate::test_support::ScratchDb::migrated(&admin_url, "sched_next_wake").await;
+    let db = Db::from_pool(pool);
+    let active_community = db
+        .ensure_configured_community("sched-wake-active.test")
+        .await
+        .expect("active community")
+        .id;
+    let deleted_community = db
+        .ensure_configured_community("sched-wake-deleted.test")
+        .await
+        .expect("deleted community")
+        .id;
+
+    // 1. Empty table -> None.
+    assert_eq!(db.next_schedule_wake_at(T).await.expect("empty wake"), None);
+
+    let author = Keys::generate();
+    let author_bytes = author.public_key().to_bytes();
+
+    // 2. Future pending sends return the earliest `not_before` among active communities.
+    let s_far = schedule_id();
+    let s_near = schedule_id();
+    let s_deleted = schedule_id();
+    for (community, sched, due) in [
+        (active_community, &s_far, T + 3_600),
+        (active_community, &s_near, T + 120),
+        (deleted_community, &s_deleted, T + 10),
+    ] {
+        let ev = instruction_event(&author, sched, 1);
+        assert_eq!(
+            db.store_schedule_instruction(
+                community,
+                &ScheduleInstruction {
+                    event: &ev,
+                    schedule_id: sched,
+                    generation: 1,
+                    active: Some(ActiveSchedule {
+                        not_before: due,
+                        channel_id: Uuid::from_u128(1),
+                        owner: None,
+                    }),
+                    nip_fi: None,
+                    max_pending: 100,
+                },
+                T,
+            )
+            .await
+            .expect("store future"),
+            InstructionOutcome::Stored
+        );
+    }
+    crate::test_support::set_deletion_state(db.pool(), *deleted_community.as_uuid(), "tombstone")
+        .await;
+    assert_eq!(
+        db.next_schedule_wake_at(T).await.expect("future wake"),
+        Some(T + 120),
+        "must pick earliest active future schedule and ignore tombstoned community"
+    );
+
+    // 3. Overdue unclaimed pending rows are excluded (prevents hot-spin when a
+    // community's Send Later flag is off); overdue claimed retries ARE included.
+    assert_eq!(
+        db.next_schedule_wake_at(T + 120)
+            .await
+            .expect("overdue unclaimed ignored"),
+        Some(T + 3_600)
+    );
+    assert!(db
+        .claim_schedule(
+            active_community,
+            &PendingSchedule {
+                author: &author_bytes,
+                schedule_id: &s_near,
+                generation: 1,
+            },
+            T + 120,
+            T + 135,
+        )
+        .await
+        .expect("claim overdue"));
+    assert_eq!(
+        db.next_schedule_wake_at(T + 120)
+            .await
+            .expect("overdue claimed retry"),
+        Some(T + 135)
+    );
+
+    // 4. Unpublished cancellation: unclaimed -> immediate (`now`), claimed -> `claimed_until`.
+    let cancelled = db
+        .cancel_schedules(
+            active_community,
+            CancelTarget::Pubkey(&author_bytes),
+            "banned",
+            T + 125,
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(cancelled, 2);
+    assert_eq!(
+        db.next_schedule_wake_at(T + 125)
+            .await
+            .expect("unclaimed cancellation wakes immediately"),
+        Some(T + 125)
+    );
+    assert!(db
+        .claim_cancellation_status(active_community, &author_bytes, &s_near, T + 125, T + 140)
+        .await
+        .expect("claim first cancel"));
+    assert!(db
+        .claim_cancellation_status(active_community, &author_bytes, &s_far, T + 125, T + 145)
+        .await
+        .expect("claim second cancel"));
+    assert_eq!(
+        db.next_schedule_wake_at(T + 125)
+            .await
+            .expect("claimed cancellations return earliest claim expiry"),
+        Some(T + 140)
+    );
+}

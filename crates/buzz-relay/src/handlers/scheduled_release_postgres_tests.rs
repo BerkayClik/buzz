@@ -881,3 +881,96 @@ async fn deferred_actions_off_blocks_release_while_nip_fi_evaluates() {
     );
     assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
+    use std::time::Duration;
+
+    use super::scheduled_release::run_leader_loop;
+    use super::scheduled_send::ENABLED_FLAG;
+
+    let b = bench().await;
+    b.switches.set(ENABLED_FLAG, true);
+
+    // Unique per-test advisory lock key so concurrent tests never collide.
+    let lock_key = i64::from_le_bytes(
+        b.f.tenant.community().as_uuid().as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    );
+
+    // Start the first replica with a 60s backstop and a short 100ms follower check.
+    let first = tokio::spawn(run_leader_loop(
+        Arc::clone(&b.f.state),
+        lock_key,
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    ));
+
+    // Wait until the first replica acquires the session leader lock.
+    let acquired_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if b.f
+            .state
+            .db
+            .try_lock_session_leader(lock_key)
+            .await
+            .expect("probe lock")
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < acquired_deadline,
+            "first replica must acquire session leader lock"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let standby = tokio::spawn(run_leader_loop(
+        Arc::clone(&b.f.state),
+        lock_key,
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    ));
+
+    // While the leader is sleeping on its 60s backstop, submit a schedule due
+    // in 1s. `scheduled_send::accept` fires `notify_scheduled_send_wake`, so
+    // the leader must deliver well before the 60s backstop.
+    let due1 = chrono::Utc::now().timestamp() + 1;
+    let msg1 = note(&b, b.channel, due1, "woken by nudge", &[]);
+    let addr1 = schedule(&b, &msg1).await;
+
+    let deliver1_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while outcome(&b, &addr1).await != sent(&msg1) {
+        assert!(
+            tokio::time::Instant::now() < deliver1_deadline,
+            "leader must wake on nudge well before 60s backstop; got {:?}",
+            outcome(&b, &addr1).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Abort the active leader; the standby replica must acquire the released
+    // session lock and deliver the next near-term schedule.
+    first.abort();
+    let _ = first.await;
+
+    let due2 = chrono::Utc::now().timestamp() + 1;
+    let msg2 = note(&b, b.channel, due2, "delivered after failover", &[]);
+    let addr2 = schedule(&b, &msg2).await;
+
+    let deliver2_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while outcome(&b, &addr2).await != sent(&msg2) {
+        assert!(
+            tokio::time::Instant::now() < deliver2_deadline,
+            "standby must take over leadership and deliver; got {:?}",
+            outcome(&b, &addr2).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    standby.abort();
+    let _ = standby.await;
+}

@@ -1,23 +1,32 @@
 //! NIP-SL release: sending the schedules whose time has come, and storing the
 //! statuses of the schedules the relay cancelled.
 //!
-//! Every relay process runs [`run`], and the processes do not coordinate. A
-//! schedule ends by one conditional update of its row, so the process that
-//! lands the update sends the message and the others find nothing to change.
-//! The claim a process takes first only keeps the others from repeating its
-//! work, and spaces the attempts at a release that has to wait.
+//! One relay process at a time holds the [`SCHEDULED_RELEASE_LOCK_KEY`] session
+//! advisory lock via [`buzz_db::SessionLeader`], running horizon sleep
+//! (`next_schedule_wake_at`) capped at [`BACKSTOP_POLL`] and waking early on
+//! cross-pod Redis pub/sub nudges (`buzz:scheduled-send:wake`). Standby
+//! processes check the session lock every [`FOLLOWER_POLL_EVERY`] and execute
+//! zero queries against `scheduled_sends`.
+//!
+//! Leadership is purely a coordination optimization — never the correctness
+//! boundary. Every schedule still ends by one conditional update of its row
+//! inside the same transaction as the message insert, so even during a brief
+//! leader handoff overlap no duplicate message can be stored or fanned out.
 
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use buzz_auth::LimitType;
 use buzz_core::{StoredEvent, TenantContext};
 use buzz_db::scheduled_send::{CancelTarget, DueSchedule, PendingSchedule};
-use buzz_db::DbError;
+use buzz_db::{DbError, SessionLeader};
+use buzz_pubsub::ScheduledSendWake;
 use futures_util::StreamExt;
 use nostr::{Event, PublicKey};
-use tracing::{error, warn};
+use tokio::sync::broadcast;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::ingest::{BanRefusal, ChannelWrite, IngestError};
@@ -29,13 +38,24 @@ use super::scheduled_send::{
 };
 use crate::state::AppState;
 
-/// Time between passes over the due schedules when Send Later is active.
-const PASS_EVERY: Duration = Duration::from_secs(1);
-/// Time between passes when no active community has Send Later enabled and the
-/// last pass found no work.
-const IDLE_POLL_EVERY: Duration = Duration::from_secs(30);
-/// Initial pause after a failed pass; doubles on consecutive failures up to
-/// [`FAILED_PASS_MAX_PAUSE`].
+/// Deployment-wide PostgreSQL session advisory lock electing the single
+/// scheduled-send release leader (`"BUZZSCHD"` in ASCII hex).
+pub(crate) const SCHEDULED_RELEASE_LOCK_KEY: i64 = 0x4255_5A5A_5343_4844;
+/// Maximum startup jitter so pods booting together do not race the lock in step.
+const STARTUP_JITTER_MAX: Duration = Duration::from_secs(1);
+/// Maximum sleep for the active leader when no schedule is due sooner. Also
+/// backstops any dropped Redis pub/sub wake nudge well inside `RELEASE_WINDOW`.
+const BACKSTOP_POLL: Duration = Duration::from_secs(60);
+/// Schedules accepted with `not_before` within this horizon of `now` emit a
+/// wake nudge so a sleeping leader pulls its deadline forward immediately.
+pub(crate) const WAKE_NOTIFY_HORIZON_SECS: i64 = BACKSTOP_POLL.as_secs() as i64 + 5;
+/// How often standby pods attempt to acquire [`SCHEDULED_RELEASE_LOCK_KEY`].
+const FOLLOWER_POLL_EVERY: Duration = Duration::from_secs(15);
+/// Small cushion past an integer second boundary so `Utc::now().timestamp()`
+/// reaches `wake_at` on the first wake without an early-wake double probe.
+const WAKE_CUSHION: Duration = Duration::from_millis(50);
+/// Initial pause after a failed pass or lock attempt; doubles on consecutive
+/// failures up to [`FAILED_PASS_MAX_PAUSE`].
 const FAILED_PASS_MIN_PAUSE: Duration = Duration::from_secs(2);
 /// Maximum pause after consecutive failed passes.
 const FAILED_PASS_MAX_PAUSE: Duration = Duration::from_secs(30);
@@ -47,8 +67,8 @@ const RELEASE_CONCURRENCY: usize = 8;
 /// Short lease held while signing and storing a `missed` or `cancelled` status
 /// so multiple pods do not sign duplicate statuses for the same row.
 const STATUS_CLAIM_SECS: i64 = 15;
-/// Passes between retention sweeps.
-const RETENTION_EVERY: u32 = 600;
+/// Wall-clock interval between retention sweeps.
+const RETENTION_EVERY: Duration = Duration::from_secs(600);
 /// A release that has to wait is tried again after as long as it has already
 /// waited since its time, within these bounds, in seconds.
 const RETRY_SECS: RangeInclusive<i64> = 5..=120;
@@ -131,31 +151,111 @@ pub(crate) async fn store(
     Ok(Some((stored, inserted, snapshots)))
 }
 
-/// Pause before the next pass: [`PASS_EVERY`] after a healthy active pass,
-/// jittered [`IDLE_POLL_EVERY`] when no active community has Send Later enabled
-/// and the last pass found no work, or capped exponential backoff jittered down
-/// by up to 20% after consecutive failures so pods recovering from a shared DB
-/// outage do not retry in lockstep.
-fn next_pass_pause(consecutive_failures: u32, active: bool, jitter_unit: f64) -> Duration {
+/// Scale `base` down by up to 20% using `jitter_unit` in `[0.0, 1.0]`.
+fn jittered_duration(base: Duration, jitter_unit: f64) -> Duration {
     let jitter_scale = 1.0 - jitter_unit.clamp(0.0, 1.0) * 0.2;
-    let base = match consecutive_failures {
-        0 if active => return PASS_EVERY,
-        0 => IDLE_POLL_EVERY,
-        n => FAILED_PASS_MIN_PAUSE
-            .saturating_mul(1u32 << (n - 1).min(16))
-            .min(FAILED_PASS_MAX_PAUSE),
-    };
     base.mul_f64(jitter_scale)
 }
 
-async fn any_community_enabled(state: &AppState) -> Result<bool, DbError> {
-    if !relay_can_run_send_later(state) {
-        return Ok(false);
+/// Capped exponential backoff after consecutive failed passes or lock attempts,
+/// jittered down by up to 20% so pods recovering from a shared DB outage do not
+/// retry in lockstep.
+fn failed_pass_pause(consecutive_failures: u32, jitter_unit: f64) -> Duration {
+    let n = consecutive_failures.max(1);
+    let base = FAILED_PASS_MIN_PAUSE
+        .saturating_mul(1u32 << (n - 1).min(16))
+        .min(FAILED_PASS_MAX_PAUSE);
+    jittered_duration(base, jitter_unit)
+}
+
+/// Pause between leader election attempts on standby pods.
+fn follower_pause(base: Duration, consecutive_failures: u32, jitter_unit: f64) -> Duration {
+    match consecutive_failures {
+        0 => jittered_duration(base, jitter_unit),
+        n => failed_pass_pause(n, jitter_unit),
     }
-    let communities = state.db.active_community_ids().await?;
-    Ok(communities
-        .into_iter()
-        .any(|community| is_enabled(state, community)))
+}
+
+/// How long the active leader should sleep before its next pass given the
+/// current wall clock in milliseconds (`now_millis`), the earliest actionable
+/// Unix second (`next_wake_secs`), and the maximum backstop duration.
+fn leader_wait_duration(
+    now_millis: i64,
+    next_wake_secs: Option<i64>,
+    backstop: Duration,
+) -> Duration {
+    let Some(wake_secs) = next_wake_secs else {
+        return backstop;
+    };
+    let now_secs = now_millis.div_euclid(1_000);
+    if wake_secs <= now_secs {
+        return Duration::ZERO;
+    }
+    let target_ms = wake_secs
+        .saturating_mul(1_000)
+        .saturating_add(WAKE_CUSHION.as_millis() as i64);
+    let delta_ms = target_ms.saturating_sub(now_millis).max(1) as u64;
+    Duration::from_millis(delta_ms).min(backstop)
+}
+
+/// Drain any wake hints already buffered before a pass begins so the leader
+/// only wakes on hints published after the database read starts.
+fn drain_wakes(wake_rx: &mut broadcast::Receiver<ScheduledSendWake>) {
+    while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = wake_rx.try_recv() {}
+}
+
+/// Sleep until `initial_wait` elapses or a wake hint arrives with an earlier
+/// deadline. A lagged broadcast wakes immediately; a closed broadcast stops
+/// polling and waits out the remaining sleep cleanly without spinning.
+async fn wait_for_wake(
+    initial_wait: Duration,
+    wake_rx: &mut broadcast::Receiver<ScheduledSendWake>,
+    now_millis: &(dyn Fn() -> i64 + Sync),
+) {
+    if initial_wait.is_zero() {
+        return;
+    }
+    let mut deadline = tokio::time::Instant::now() + initial_wait;
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    let mut wake_open = true;
+    loop {
+        if !wake_open {
+            sleep.as_mut().await;
+            return;
+        }
+        tokio::select! {
+            () = &mut sleep => return,
+            recv = wake_rx.recv() => match recv {
+                Ok(ScheduledSendWake { wake_at }) => {
+                    let now_inst = tokio::time::Instant::now();
+                    let remaining = deadline.saturating_duration_since(now_inst);
+                    let candidate = leader_wait_duration(now_millis(), Some(wake_at), remaining);
+                    if candidate.is_zero() {
+                        return;
+                    }
+                    if candidate < remaining {
+                        deadline = now_inst + candidate;
+                        sleep.as_mut().reset(deadline);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => return,
+                Err(broadcast::error::RecvError::Closed) => wake_open = false,
+            },
+        }
+    }
+}
+
+fn record_leader_gauge(is_leader: bool) {
+    metrics::gauge!("buzz_scheduled_release_is_leader").set(if is_leader { 1.0 } else { 0.0 });
+}
+
+fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 /// Release due schedules until the process stops. Intended for `tokio::spawn`.
@@ -163,69 +263,142 @@ pub async fn run(state: Arc<AppState>) {
     if !relay_can_run_send_later(&state) {
         return;
     }
-    // Spread pods across the poll interval on startup / rolling restart.
-    tokio::time::sleep(PASS_EVERY.mul_f64(rand::random::<f64>())).await;
+    // Spread pods across the startup window on boot / rolling restart.
+    tokio::time::sleep(STARTUP_JITTER_MAX.mul_f64(rand::random::<f64>())).await;
+    run_leader_loop(
+        state,
+        SCHEDULED_RELEASE_LOCK_KEY,
+        BACKSTOP_POLL,
+        FOLLOWER_POLL_EVERY,
+    )
+    .await;
+}
+
+/// Leader-elected horizon-sleep release loop with injectable lock key and
+/// intervals for Postgres integration tests.
+pub(crate) async fn run_leader_loop(
+    state: Arc<AppState>,
+    lock_key: i64,
+    backstop: Duration,
+    follower_poll: Duration,
+) {
     let clock = || chrono::Utc::now().timestamp();
-    let mut pass: u32 = 0;
+    let clock_millis = || chrono::Utc::now().timestamp_millis();
+    let mut wake_rx = state.pubsub.subscribe_scheduled_send_wake();
+    let mut leader: Option<SessionLeader> = None;
+    let mut last_retention: Option<Instant> = None;
     let mut consecutive_failures: u32 = 0;
-    let mut any_enabled = false;
-    let mut last_enabled_check: Option<Instant> = None;
+    record_leader_gauge(false);
+
     loop {
-        let should_refresh_enabled =
-            last_enabled_check.is_none_or(|t| t.elapsed() >= IDLE_POLL_EVERY);
-        let enabled_now = if should_refresh_enabled {
-            match any_community_enabled(&state).await {
-                Ok(enabled) => {
-                    any_enabled = enabled;
-                    last_enabled_check = Some(Instant::now());
-                    Ok(enabled)
-                }
-                Err(e) => Err(e),
+        if let Some(guard) = leader.as_mut() {
+            if !guard.is_live().await {
+                warn!("scheduled send leader lock session lost; re-electing");
+                leader = None;
+                record_leader_gauge(false);
             }
-        } else {
-            Ok(any_enabled)
-        };
-        let retention = pass.is_multiple_of(RETENTION_EVERY);
-        pass = pass.wrapping_add(1);
-        let active = match enabled_now {
-            Ok(enabled) => match run_pass(&state, &clock, retention).await {
-                Ok(had_work) => {
+        }
+        if leader.is_none() {
+            match state.db.try_lock_session_leader(lock_key).await {
+                Ok(Some(acquired)) => {
+                    info!("acquired scheduled send release leader lock");
+                    leader = Some(acquired);
                     consecutive_failures = 0;
-                    enabled || had_work
+                    record_leader_gauge(true);
+                }
+                Ok(None) => {
+                    consecutive_failures = 0;
+                    let pause = follower_pause(follower_poll, 0, rand::random::<f64>());
+                    tokio::time::sleep(pause).await;
+                    continue;
                 }
                 Err(e) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
-                    error!(consecutive_failures, "scheduled send pass failed: {e}");
-                    false
+                    error!(
+                        consecutive_failures,
+                        "scheduled send leader lock attempt failed: {e}"
+                    );
+                    let pause =
+                        follower_pause(follower_poll, consecutive_failures, rand::random::<f64>());
+                    tokio::time::sleep(pause).await;
+                    continue;
                 }
-            },
+            }
+        }
+
+        // Drain stale wake hints before reading the DB so any write committed
+        // after this pass begins stays buffered for `wait_for_wake`.
+        drain_wakes(&mut wake_rx);
+
+        let retention = last_retention.is_none_or(|t| t.elapsed() >= RETENTION_EVERY);
+        match run_pass(&state, &clock, retention).await {
+            Ok(outcome) => {
+                if retention {
+                    last_retention = Some(Instant::now());
+                }
+                let next_wake = match state.db.next_schedule_wake_at(clock()).await {
+                    Ok(db_next) => {
+                        if !outcome.had_claim_error {
+                            consecutive_failures = 0;
+                        } else {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                        }
+                        min_opt(db_next, outcome.earliest_disabled_expiry)
+                    }
+                    Err(e) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        error!(
+                            consecutive_failures,
+                            "scheduled send next-wake lookup failed: {e}"
+                        );
+                        let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
+                        wait_for_wake(pause, &mut wake_rx, &clock_millis).await;
+                        continue;
+                    }
+                };
+                let wait = leader_wait_duration(clock_millis(), next_wake, backstop);
+                if outcome.had_claim_error && wait.is_zero() {
+                    let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
+                    wait_for_wake(pause, &mut wake_rx, &clock_millis).await;
+                } else {
+                    wait_for_wake(wait, &mut wake_rx, &clock_millis).await;
+                }
+            }
             Err(e) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                error!(
-                    consecutive_failures,
-                    "scheduled send community flag check failed: {e}"
-                );
-                false
+                error!(consecutive_failures, "scheduled send pass failed: {e}");
+                let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
+                tokio::time::sleep(pause).await;
             }
-        };
-        let pause = next_pass_pause(consecutive_failures, active, rand::random::<f64>());
-        tokio::time::sleep(pause).await;
+        }
     }
+}
+
+struct PassOutcome {
+    /// Earliest `not_before + RELEASE_WINDOW + 1` among overdue rows skipped
+    /// because their community's Send Later flag is currently off.
+    earliest_disabled_expiry: Option<i64>,
+    /// Whether a transient error left an unclaimed row behind on this pass.
+    had_claim_error: bool,
 }
 
 async fn run_pass(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
     retention: bool,
-) -> Result<bool, DbError> {
+) -> Result<PassOutcome, DbError> {
     // Publish pre-existing cancellation statuses ahead of due releases so
     // cancellations do not wait behind a large burst of releases. If any
     // releases ran, sweep once more so newly discovered cancellations (e.g.
     // ban or channel deletion found at release) publish on the same tick.
-    let cancelled_work = publish_cancellations(state, clock()).await?;
-    let release_work = release_due(state, clock).await?;
-    if release_work {
-        let _ = publish_cancellations(state, clock()).await?;
+    let cancel_before = publish_cancellations_pass(state, clock()).await?;
+    let release_pass = release_due_pass(state, clock).await?;
+    let mut had_claim_error = cancel_before.had_claim_error || release_pass.had_claim_error;
+    if release_pass.had_work {
+        match publish_cancellations_pass(state, clock()).await {
+            Ok(cancel_after) => had_claim_error |= cancel_after.had_claim_error,
+            Err(_) => had_claim_error = true,
+        }
     }
     if retention {
         let now = clock();
@@ -234,17 +407,36 @@ async fn run_pass(
             .expire_schedules(now - TEXT_RETENTION, now - STATUS_RETENTION)
             .await?;
     }
-    Ok(cancelled_work || release_work)
+    Ok(PassOutcome {
+        earliest_disabled_expiry: release_pass.earliest_disabled_expiry,
+        had_claim_error,
+    })
+}
+
+struct ReleasePassResult {
+    had_work: bool,
+    earliest_disabled_expiry: Option<i64>,
+    had_claim_error: bool,
 }
 
 /// One pass over the schedules that are due at `clock()`.
 /// Returns whether any due schedules were found.
+#[cfg(test)]
 pub(crate) async fn release_due(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
 ) -> Result<bool, DbError> {
+    Ok(release_due_pass(state, clock).await?.had_work)
+}
+
+async fn release_due_pass(
+    state: &Arc<AppState>,
+    clock: &(dyn Fn() -> i64 + Sync),
+) -> Result<ReleasePassResult, DbError> {
     let mut after = None;
     let mut had_work = false;
+    let earliest_disabled = AtomicI64::new(i64::MAX);
+    let had_claim_error = AtomicBool::new(false);
     loop {
         let page = state
             .db
@@ -253,32 +445,72 @@ pub(crate) async fn release_due(
         if !page.is_empty() {
             had_work = true;
         }
+        let earliest_ref = &earliest_disabled;
+        let claim_err_ref = &had_claim_error;
         futures_util::stream::iter(&page)
             .for_each_concurrent(RELEASE_CONCURRENCY, |due| async move {
-                if let Err(reason) = release(state, due, clock()).await {
+                let now = clock();
+                if now <= due.not_before.saturating_add(RELEASE_WINDOW)
+                    && !is_enabled(state, due.community_id)
+                {
+                    let expiry = due
+                        .not_before
+                        .saturating_add(RELEASE_WINDOW)
+                        .saturating_add(1);
+                    earliest_ref.fetch_min(expiry, Ordering::Relaxed);
+                    return;
+                }
+                if let Err(reason) = release(state, due, now).await {
                     count("deferred");
+                    claim_err_ref.store(true, Ordering::Relaxed);
                     warn!(community = %due.community_id, "scheduled send deferred: {reason}");
                 }
             })
             .await;
         if (page.len() as i64) < PAGE {
-            return Ok(had_work);
+            let expiry = earliest_disabled.load(Ordering::Relaxed);
+            return Ok(ReleasePassResult {
+                had_work,
+                earliest_disabled_expiry: (expiry != i64::MAX).then_some(expiry),
+                had_claim_error: had_claim_error.load(Ordering::Relaxed),
+            });
         }
         after = page.into_iter().last();
     }
 }
 
+struct CancelPassResult {
+    #[cfg(test)]
+    had_work: bool,
+    had_claim_error: bool,
+}
+
 /// Store the status of each schedule the relay cancelled, up to one page.
 /// Returns whether any unpublished cancellations were found.
+#[cfg(test)]
 pub(crate) async fn publish_cancellations(
     state: &Arc<AppState>,
     now: i64,
 ) -> Result<bool, DbError> {
+    Ok(publish_cancellations_pass(state, now).await?.had_work)
+}
+
+async fn publish_cancellations_pass(
+    state: &Arc<AppState>,
+    now: i64,
+) -> Result<CancelPassResult, DbError> {
     if state.config.relay_private_key.is_none() {
-        return Ok(false);
+        return Ok(CancelPassResult {
+            #[cfg(test)]
+            had_work: false,
+            had_claim_error: false,
+        });
     }
     let rows = state.db.schedules_awaiting_status(now, PAGE).await?;
+    #[cfg(test)]
     let had_work = !rows.is_empty();
+    let had_claim_error = AtomicBool::new(false);
+    let claim_err_ref = &had_claim_error;
     futures_util::stream::iter(rows)
         .for_each_concurrent(RELEASE_CONCURRENCY, |cancelled| async move {
             match state
@@ -295,6 +527,7 @@ pub(crate) async fn publish_cancellations(
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(error) => {
+                    claim_err_ref.store(true, Ordering::Relaxed);
                     warn!(
                         community = %cancelled.community_id,
                         "schedule status claim deferred: {}",
@@ -343,7 +576,11 @@ pub(crate) async fn publish_cancellations(
             }
         })
         .await;
-    Ok(had_work)
+    Ok(CancelPassResult {
+        #[cfg(test)]
+        had_work,
+        had_claim_error: had_claim_error.load(Ordering::Relaxed),
+    })
 }
 
 /// Sign the status of `schedule`.
@@ -703,22 +940,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn next_pass_pause_backs_off_with_cap_and_jitter() {
-        assert_eq!(next_pass_pause(0, true, 0.0), PASS_EVERY);
-        assert_eq!(next_pass_pause(0, true, 1.0), PASS_EVERY);
-        assert_eq!(next_pass_pause(0, false, 0.0), IDLE_POLL_EVERY);
-        assert_eq!(next_pass_pause(0, false, 1.0), Duration::from_secs(24));
-        assert_eq!(next_pass_pause(1, true, 0.0), Duration::from_secs(2));
-        assert_eq!(next_pass_pause(1, true, 1.0), Duration::from_millis(1_600));
-        assert_eq!(next_pass_pause(2, true, 0.0), Duration::from_secs(4));
-        assert_eq!(next_pass_pause(3, true, 0.0), Duration::from_secs(8));
-        assert_eq!(next_pass_pause(4, true, 0.0), Duration::from_secs(16));
-        assert_eq!(next_pass_pause(5, true, 0.0), FAILED_PASS_MAX_PAUSE);
-        assert_eq!(next_pass_pause(u32::MAX, false, 0.0), FAILED_PASS_MAX_PAUSE);
+    fn backoff_and_follower_pause_scale_with_cap_and_jitter() {
         assert_eq!(
-            next_pass_pause(u32::MAX, false, 1.0),
-            Duration::from_secs(24)
+            follower_pause(FOLLOWER_POLL_EVERY, 0, 0.0),
+            FOLLOWER_POLL_EVERY
         );
+        assert_eq!(
+            follower_pause(FOLLOWER_POLL_EVERY, 0, 1.0),
+            Duration::from_secs(12)
+        );
+        assert_eq!(failed_pass_pause(1, 0.0), Duration::from_secs(2));
+        assert_eq!(failed_pass_pause(1, 1.0), Duration::from_millis(1_600));
+        assert_eq!(failed_pass_pause(2, 0.0), Duration::from_secs(4));
+        assert_eq!(failed_pass_pause(3, 0.0), Duration::from_secs(8));
+        assert_eq!(failed_pass_pause(4, 0.0), Duration::from_secs(16));
+        assert_eq!(failed_pass_pause(5, 0.0), FAILED_PASS_MAX_PAUSE);
+        assert_eq!(failed_pass_pause(u32::MAX, 0.0), FAILED_PASS_MAX_PAUSE);
+        assert_eq!(failed_pass_pause(u32::MAX, 1.0), Duration::from_secs(24));
+    }
+
+    #[test]
+    fn leader_wait_duration_respects_horizon_cushion_and_backstop() {
+        let backstop = Duration::from_secs(60);
+        // No pending work -> full backstop sleep.
+        assert_eq!(leader_wait_duration(1_000_000, None, backstop), backstop);
+        // Already due or immediate wake (0) -> zero wait.
+        assert_eq!(
+            leader_wait_duration(1_000_500, Some(0), backstop),
+            Duration::ZERO
+        );
+        assert_eq!(
+            leader_wait_duration(1_000_500, Some(1_000), backstop),
+            Duration::ZERO
+        );
+        // Sub-second precision: 1000.900s waiting for 1001s -> 100ms + 50ms cushion.
+        assert_eq!(
+            leader_wait_duration(1_000_900, Some(1_001), backstop),
+            Duration::from_millis(150)
+        );
+        // 12 hours away -> capped at backstop.
+        assert_eq!(
+            leader_wait_duration(1_000_000, Some(1_000 + 12 * 3600), backstop),
+            backstop
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_wake_pulls_deadline_forward_and_ignores_far_wakes() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let origin_ms: i64 = 1_900_000_000_000;
+        let started = tokio::time::Instant::now();
+        let now_ms = move || origin_ms + started.elapsed().as_millis() as i64;
+
+        // Send a far-future wake (12h away) followed by a near-term wake (10s away).
+        tx.send(ScheduledSendWake {
+            wake_at: 1_900_000_000 + 12 * 3600,
+        })
+        .expect("far wake");
+        tx.send(ScheduledSendWake {
+            wake_at: 1_900_000_010,
+        })
+        .expect("near wake");
+
+        wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
+        assert_eq!(started.elapsed(), Duration::from_millis(10_050));
+
+        // Immediate cancellation wake (0) breaks out immediately.
+        let t1 = tokio::time::Instant::now();
+        tx.send(ScheduledSendWake { wake_at: 0 }).expect("now wake");
+        wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
+        assert_eq!(t1.elapsed(), Duration::ZERO);
+
+        // Closed channel finishes remaining sleep cleanly without spinning.
+        drop(tx);
+        let t2 = tokio::time::Instant::now();
+        wait_for_wake(Duration::from_secs(5), &mut rx, &now_ms).await;
+        assert_eq!(t2.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_wake_returns_immediately_on_lagged_receiver() {
+        let (tx, mut rx) = broadcast::channel(1);
+        tx.send(ScheduledSendWake {
+            wake_at: 9_999_999_999,
+        })
+        .expect("first");
+        tx.send(ScheduledSendWake {
+            wake_at: 9_999_999_999,
+        })
+        .expect("second overflows capacity=1");
+
+        let started = tokio::time::Instant::now();
+        wait_for_wake(Duration::from_secs(60), &mut rx, &|| 1_900_000_000_000).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]

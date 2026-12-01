@@ -47,6 +47,8 @@ pub mod presence;
 pub mod publisher;
 /// Redis-backed rate limiter (fixed-window INCR + EXPIRE).
 pub mod rate_limiter;
+/// Cross-pod wake nudges for the NIP-SL scheduled-send release leader.
+pub mod scheduled_send;
 /// Redis SUBSCRIBE for channel event delivery.
 pub mod subscriber;
 /// Community-scoped Redis event topics.
@@ -68,6 +70,10 @@ use crate::cache_invalidation::{
 use crate::conn_control::{conn_control_channel, ConnControl, ScopedConnControl};
 pub use crate::conn_control::{decode_nip_fi_disconnect, encode_nip_fi_disconnect};
 pub use crate::conn_control::{NipFiDisconnect, NipFiSubscription};
+pub use crate::scheduled_send::{
+    decode_scheduled_send_wake, encode_scheduled_send_wake, ScheduledSendWake,
+    SCHEDULED_SEND_WAKE_CHANNEL,
+};
 pub use crate::topic::{channel_key, global_key, EventTopic, EventTopicKey};
 
 /// A Nostr event received on a scoped Redis event topic, broadcast to local subscribers.
@@ -144,6 +150,7 @@ pub struct PubSubManager {
     cache_invalidation_tx: broadcast::Sender<ScopedCacheInvalidation>,
     conn_control_tx: broadcast::Sender<ScopedConnControl>,
     nip_fi_disconnect_tx: broadcast::Sender<NipFiDisconnect>,
+    scheduled_send_wake_tx: broadcast::Sender<ScheduledSendWake>,
     nip_fi_subscription: watch::Sender<NipFiSubscription>,
     link: watch::Sender<LinkState>,
 }
@@ -163,6 +170,7 @@ impl PubSubManager {
         let (cache_invalidation_tx, _) = broadcast::channel(4096);
         let (conn_control_tx, _) = broadcast::channel(4096);
         let (nip_fi_disconnect_tx, _) = broadcast::channel(4096);
+        let (scheduled_send_wake_tx, _) = broadcast::channel(256);
         let (subscription_tx, subscription_rx) = mpsc::channel(SUBSCRIPTION_COMMAND_CAPACITY);
 
         Ok(Self {
@@ -177,6 +185,7 @@ impl PubSubManager {
             cache_invalidation_tx,
             conn_control_tx,
             nip_fi_disconnect_tx,
+            scheduled_send_wake_tx,
             nip_fi_subscription: watch::Sender::new(NipFiSubscription::default()),
             link: watch::Sender::new(LinkState::default()),
         })
@@ -238,6 +247,16 @@ impl PubSubManager {
             self.nip_fi_disconnect_tx.clone(),
             self.nip_fi_subscription.clone(),
             channels,
+        )
+        .await;
+    }
+
+    /// Starts the scheduled-send wake subscriber loop with automatic
+    /// reconnection. Runs forever — spawn this in a background task.
+    pub async fn run_scheduled_send_wake_subscriber(self: Arc<Self>) {
+        scheduled_send::run_scheduled_send_wake_subscriber(
+            self.redis_url.clone(),
+            self.scheduled_send_wake_tx.clone(),
         )
         .await;
     }
@@ -368,6 +387,35 @@ impl PubSubManager {
     /// Returns a new broadcast receiver for cross-pod NIP-FI disconnect commands.
     pub fn subscribe_nip_fi_disconnect(&self) -> broadcast::Receiver<NipFiDisconnect> {
         self.nip_fi_disconnect_tx.subscribe()
+    }
+
+    /// Returns a new broadcast receiver for scheduled-send release wake nudges.
+    pub fn subscribe_scheduled_send_wake(&self) -> broadcast::Receiver<ScheduledSendWake> {
+        self.scheduled_send_wake_tx.subscribe()
+    }
+
+    /// Deliver a scheduled-send wake hint directly to local receivers on this
+    /// process without waiting on Redis loopback.
+    pub fn notify_scheduled_send_wake_local(&self, wake: ScheduledSendWake) {
+        let _ = self.scheduled_send_wake_tx.send(wake);
+    }
+
+    /// Publish a scheduled-send wake hint to all pods over Redis pub/sub.
+    ///
+    /// Pure latency hint: the database remains the source of truth and the
+    /// leader's backstop sleep handles any dropped message.
+    pub async fn publish_scheduled_send_wake(
+        &self,
+        wake: ScheduledSendWake,
+    ) -> Result<i64, PubSubError> {
+        let mut conn = self.pool.clone();
+        let payload = encode_scheduled_send_wake(wake)?;
+        let subscriber_count: i64 = redis::cmd("PUBLISH")
+            .arg(SCHEDULED_SEND_WAKE_CHANNEL)
+            .arg(&payload)
+            .query_async(&mut conn)
+            .await?;
+        Ok(subscriber_count)
     }
 
     /// Watch the NIP-FI disconnect subscription: every confirmed subscribe

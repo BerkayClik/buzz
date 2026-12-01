@@ -2564,6 +2564,27 @@ impl AppState {
         Ok(closed)
     }
 
+    /// Nudge the scheduled-send release leader (locally and across pods) that
+    /// work is actionable at or before `wake_at` (Unix seconds; `0` means now).
+    ///
+    /// Fire-and-forget: local receivers are notified synchronously so same-pod
+    /// wakes do not depend on Redis loopback, and cross-pod publication runs
+    /// asynchronously without blocking the request path. A dropped publish is
+    /// backstopped by the leader's bounded horizon sleep.
+    pub fn notify_scheduled_send_wake(&self, wake_at: i64) {
+        if !crate::handlers::scheduled_send::relay_can_run_send_later(self) {
+            return;
+        }
+        let wake = buzz_pubsub::ScheduledSendWake { wake_at };
+        self.pubsub.notify_scheduled_send_wake_local(wake);
+        let pubsub = Arc::clone(&self.pubsub);
+        tokio::spawn(async move {
+            if let Err(e) = pubsub.publish_scheduled_send_wake(wake).await {
+                tracing::warn!("Failed to publish scheduled-send wake nudge: {e}");
+            }
+        });
+    }
+
     /// Consumes cross-pod connection-control commands until the broadcast closes.
     ///
     /// Pubkey disconnects are in-memory and run inline. Community disconnects
