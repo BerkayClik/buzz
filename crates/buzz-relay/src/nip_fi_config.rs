@@ -304,8 +304,10 @@ pub struct NipFiRelayConfig {
     pub accept_shadow_disconnects: bool,
     /// `BUZZ_NIP_FI_DEFERRED_ACTIONS`: whether this relay applies NIP-FI
     /// §Deferred actions (durable Postgres disconnect records, Postgres
-    /// admission clock, atomic disconnect+cancel). Defaults to `true` in
-    /// production; `false` in DB-less unit test fixtures.
+    /// admission clock, atomic disconnect+cancel). Defaults to `false` so
+    /// enforcing NIP-FI relays without Send Later pay no extra writer-pool
+    /// or disconnect-transaction overhead; enable together with
+    /// `buzz.relay.scheduled-sends.*`.
     pub deferred_actions_enabled: bool,
 }
 
@@ -320,7 +322,7 @@ impl NipFiRelayConfig {
         let accept_shadow_disconnects =
             crate::config::parse_bool("BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS", false)?;
         let deferred_actions_enabled =
-            crate::config::parse_bool("BUZZ_NIP_FI_DEFERRED_ACTIONS", true)?;
+            crate::config::parse_bool("BUZZ_NIP_FI_DEFERRED_ACTIONS", false)?;
         if accept_shadow_disconnects && mode != NipFiMode::Enforce {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS requires BUZZ_NIP_FI_MODE=enforce"
@@ -955,6 +957,7 @@ mod tests {
         "BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS",
         "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
         "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS",
+        "BUZZ_NIP_FI_DEFERRED_ACTIONS",
     ];
 
     /// Same-process witness (plain libtest, not nextest): a fixture's
@@ -2251,5 +2254,19 @@ mod tests {
             };
             assert_eq!(config.builds_resolver(), expected, "{mode:?} {source:?}");
         }
+    }
+
+    #[test]
+    fn deferred_actions_defaults_to_false_and_parses_env() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        let default_cfg = NipFiRelayConfig::from_env().expect("default config");
+        assert!(!default_cfg.deferred_actions_enabled);
+
+        std::env::set_var("BUZZ_NIP_FI_DEFERRED_ACTIONS", "true");
+        let enabled_cfg = NipFiRelayConfig::from_env().expect("enabled config");
+        assert!(enabled_cfg.deferred_actions_enabled);
     }
 }

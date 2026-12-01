@@ -1366,11 +1366,16 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    // NIP-SL: every process releases due schedules. The conditional update
-    // that ends a schedule decides which process sends its message.
-    tokio::spawn(buzz_relay::handlers::scheduled_release::run(Arc::clone(
-        &state,
-    )));
+    // NIP-SL: release due schedules and publish cancellation statuses only when
+    // this process meets Send Later's process-level prerequisites (configured
+    // NIP-11 self key and NIP-FI deferred actions when NIP-FI evaluates).
+    if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
+        tokio::spawn(buzz_relay::handlers::scheduled_release::run(Arc::clone(
+            &state,
+        )));
+    } else {
+        info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
+    }
 
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(

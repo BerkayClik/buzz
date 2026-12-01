@@ -387,6 +387,7 @@ fn build_nip_fi_gate(
 
 /// Acquires a connection semaphore permit, sends the NIP-42 AUTH challenge,
 /// then drives the send, heartbeat, and receive loops until the connection closes.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_connection(
     socket: WebSocket,
@@ -399,6 +400,36 @@ pub(crate) async fn handle_connection(
     shadow_line: Option<crate::nip_fi_shadow::PendingLine>,
     connection_time: chrono::DateTime<chrono::Utc>,
 ) {
+    handle_connection_with_permit(
+        socket,
+        state,
+        addr,
+        client_ip,
+        tenant,
+        nip_fi_assertion,
+        nip_fi_shadow,
+        shadow_line,
+        connection_time,
+        None,
+    )
+    .await;
+}
+
+/// Like [`handle_connection`], accepting a connection semaphore permit already
+/// acquired during the HTTP upgrade handshake.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_connection_with_permit(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    addr: SocketAddr,
+    client_ip: Option<std::net::IpAddr>,
+    tenant: TenantContext,
+    nip_fi_assertion: Option<buzz_auth::VerifiedAssertion>,
+    nip_fi_shadow: Option<Arc<crate::nip_fi_shadow_session::ShadowSession>>,
+    shadow_line: Option<crate::nip_fi_shadow::PendingLine>,
+    connection_time: chrono::DateTime<chrono::Utc>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     // Held through bootstrap, the active handler and any refusal drain, so a
     // socket counts against `BUZZ_MAX_CONNECTIONS` for as long as it is open.
     let conn_id = Uuid::new_v4();
@@ -406,14 +437,20 @@ pub(crate) async fn handle_connection(
     // connection limit, the active handler, or this future being dropped)
     // writes the connection's one line.
     let close = crate::access::CloseLine::open(conn_id, tenant.community(), addr, client_ip);
-    let Ok(_permit) = state.conn_semaphore.clone().try_acquire_owned() else {
-        warn!(
-            peer_addr = %addr,
-            client_ip = client_ip.map(tracing::field::display),
-            "Connection limit reached, rejecting"
-        );
-        close.refused("connection_limit");
-        return;
+    let _permit = match permit {
+        Some(permit) => permit,
+        None => match state.conn_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                warn!(
+                    peer_addr = %addr,
+                    client_ip = client_ip.map(tracing::field::display),
+                    "Connection limit reached, rejecting"
+                );
+                close.refused("connection_limit");
+                return;
+            }
+        },
     };
     let cancel = CancellationToken::new();
     let close_for_run = Arc::clone(&close);

@@ -39,6 +39,16 @@ pub(crate) const MAX_CONTENT_LEN: usize = 384 * 1024;
 /// Clock difference allowed between a client and the relay on a send now.
 pub(crate) const PAST_TOLERANCE_SECS: i64 = 60;
 
+// NIP-SL §Limits summary invariants:
+// - `release_window` MUST exceed 60 and MUST NOT exceed the relay's `created_at`
+//   tolerance for ordinary events (`MAX_TIMESTAMP_DRIFT_SECS`).
+// - `status_retention` MUST exceed `text_retention`.
+const _: () = {
+    assert!(RELEASE_WINDOW > PAST_TOLERANCE_SECS);
+    assert!(RELEASE_WINDOW <= super::ingest::MAX_TIMESTAMP_DRIFT_SECS);
+    assert!(STATUS_RETENTION > TEXT_RETENTION);
+};
+
 /// The message kinds that may be scheduled.
 pub const SCHEDULABLE_KINDS: &[u32] = &[buzz_core::kind::KIND_STREAM_MESSAGE];
 
@@ -59,17 +69,29 @@ fn nip_fi_blocks_deferred(state: &AppState) -> bool {
     state.config.nip_fi.mode.evaluates() && !state.config.nip_fi.deferred_actions_enabled
 }
 
+/// Whether this relay process meets the process-level prerequisites to run
+/// Send Later: a configured NIP-11 `self` key (so statuses verify across pods
+/// and restarts) and NIP-FI deferred-action enforcement when NIP-FI evaluates.
+pub fn relay_can_run_send_later(state: &AppState) -> bool {
+    state.config.relay_private_key.is_some() && !nip_fi_blocks_deferred(state)
+}
+
 /// Whether send later is enabled (releasing pending sends) in `community`.
 pub(crate) fn is_enabled(state: &AppState, community: CommunityId) -> bool {
-    enabled(state, ACCEPTING_FLAG, community) || enabled(state, ENABLED_FLAG, community)
+    relay_can_run_send_later(state)
+        && (enabled(state, ACCEPTING_FLAG, community) || enabled(state, ENABLED_FLAG, community))
+}
+
+/// Whether `community` accepts active schedule instructions (new sends and replacements).
+pub(crate) fn is_accepting(state: &AppState, community: CommunityId) -> bool {
+    relay_can_run_send_later(state) && enabled(state, ACCEPTING_FLAG, community)
 }
 
 /// The NIP-11 `send_later` descriptor of `community`, or `None` when send
 /// later is not enabled in it, when the relay has no NIP-11 `self` key, or
 /// when NIP-FI evaluates without deferred actions enabled.
 pub(crate) fn descriptor(state: &AppState, community: CommunityId) -> Option<serde_json::Value> {
-    state.config.relay_private_key.as_ref()?;
-    if nip_fi_blocks_deferred(state) {
+    if !relay_can_run_send_later(state) {
         return None;
     }
     let accepting = enabled(state, ACCEPTING_FLAG, community);
@@ -364,19 +386,40 @@ fn accepted(outcome: InstructionOutcome) -> Result<bool, IngestError> {
 }
 
 /// A check that refuses a live send of the scheduled message refuses the
-/// instruction that carries it, for the same reason.
+/// instruction that carries it, for the same reason:
+/// - `error:` transient storage/runtime failures pass through unchanged as
+///   [`IngestError::Internal`] so clients do not mistake them for permanent refusals.
+/// - `invalid:` validity failures (NIP-SL check 10) keep the `invalid: message: <reason>`
+///   prefix, except channel-state refusals (`channel is archived`, `channel not found`)
+///   which NIP-SL check 11 classifies under `restricted: message: <reason>`.
+/// - policy/permission refusals (NIP-SL check 11) use `restricted: message: <reason>`.
 fn scheduled_message_refusal(error: IngestError) -> IngestError {
-    let reword = |message: String| {
-        let reason = message
-            .split_once(": ")
-            .map_or(message.as_str(), |(_, reason)| reason);
-        format!("restricted: message: {reason}")
+    let reword = |message: String| -> Result<String, String> {
+        if message.starts_with("error:") {
+            return Err(message);
+        }
+        let (prefix, reason) = match message.split_once(": ") {
+            Some(("invalid", reason))
+                if !matches!(reason, "channel is archived" | "channel not found") =>
+            {
+                ("invalid", reason)
+            }
+            Some((_, reason)) => ("restricted", reason),
+            None => ("restricted", message.as_str()),
+        };
+        Ok(format!("{prefix}: message: {reason}"))
     };
     match error {
         IngestError::Rejected(message) | IngestError::CanvasConflict(message) => {
-            IngestError::Rejected(reword(message))
+            match reword(message) {
+                Ok(msg) => IngestError::Rejected(msg),
+                Err(msg) => IngestError::Internal(msg),
+            }
         }
-        IngestError::AuthFailed(message) => IngestError::AuthFailed(reword(message)),
+        IngestError::AuthFailed(message) => match reword(message) {
+            Ok(msg) => IngestError::AuthFailed(msg),
+            Err(msg) => IngestError::Internal(msg),
+        },
         error @ (IngestError::Internal(_) | IngestError::Ban { .. }) => error,
     }
 }
@@ -396,7 +439,6 @@ pub(crate) async fn accept(
     deferred: Option<&DeferredActionAdmission>,
     now: i64,
 ) -> Result<bool, IngestError> {
-    const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900;
     let community = tenant.community();
     let author = event.pubkey.to_bytes();
 
@@ -422,7 +464,7 @@ pub(crate) async fn accept(
     }
 
     // Check 3: `created_at` within the relay's ±900 s tolerance.
-    if (event.created_at.as_secs() as i64 - now).abs() > MAX_TIMESTAMP_DRIFT_SECS {
+    if (event.created_at.as_secs() as i64 - now).abs() > super::ingest::MAX_TIMESTAMP_DRIFT_SECS {
         return Err(refused("invalid: event timestamp too far from server time"));
     }
 
@@ -452,10 +494,11 @@ pub(crate) async fn accept(
     let active = match instruction.form {
         Form::Cancel => None,
         Form::Active { not_before } => {
-            // NIP-SL §Federated identity / NIP-FI §Deferred actions: never
-            // accept deferred actions unless both the community switch and
-            // NIP-FI deferred-action enforcement (when NIP-FI evaluates) are on.
-            if !enabled(state, ACCEPTING_FLAG, community) || nip_fi_blocks_deferred(state) {
+            // NIP-SL §Federated identity / §Status / NIP-FI §Deferred actions:
+            // never accept deferred actions unless the relay has a configured
+            // `self` key, NIP-FI deferred-action enforcement is on (when NIP-FI
+            // evaluates), and the community's accepting flag is enabled.
+            if !is_accepting(state, community) {
                 return Err(refused("restricted: send later disabled"));
             }
             if not_before < now - PAST_TOLERANCE_SECS {
@@ -876,5 +919,39 @@ mod tests {
             T as u64
         )
         .is_ok());
+    }
+
+    #[test]
+    fn scheduled_message_refusal_preserves_invalid_and_transient_error() {
+        assert!(matches!(
+            scheduled_message_refusal(IngestError::Rejected(
+                "invalid: content exceeds maximum size of 262144 bytes".into()
+            )),
+            IngestError::Rejected(msg) if msg == "invalid: message: content exceeds maximum size of 262144 bytes"
+        ));
+        assert!(matches!(
+            scheduled_message_refusal(IngestError::Rejected(
+                "restricted: not a member of channel".into()
+            )),
+            IngestError::Rejected(msg) if msg == "restricted: message: not a member of channel"
+        ));
+        assert!(matches!(
+            scheduled_message_refusal(IngestError::AuthFailed(
+                "blocked: author is timed out".into()
+            )),
+            IngestError::AuthFailed(msg) if msg == "restricted: message: author is timed out"
+        ));
+        assert!(matches!(
+            scheduled_message_refusal(IngestError::Rejected(
+                "error: database error: pool timed out".into()
+            )),
+            IngestError::Internal(msg) if msg == "error: database error: pool timed out"
+        ));
+        assert!(matches!(
+            scheduled_message_refusal(IngestError::AuthFailed(
+                "error: database error: closed".into()
+            )),
+            IngestError::Internal(msg) if msg == "error: database error: closed"
+        ));
     }
 }

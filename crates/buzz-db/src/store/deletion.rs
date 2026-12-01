@@ -3862,10 +3862,24 @@ async fn transition_community(
 /// a lock timeout surfaces as the underlying `55P03` database error. The
 /// lock is transaction-scoped, so commit, rollback, or a dropped transaction
 /// releases it.
-pub(crate) async fn guard_community_write(
+/// Result of checking community write admission on a transaction.
+pub(crate) enum CommunityWriteGuard {
+    /// Community is active and undeleted; shared deletion lock is held.
+    Active,
+    /// Community is missing or tombstoned (`deleted_at IS NOT NULL`) and can
+    /// never return to `active`.
+    MissingOrTombstoned,
+    /// Community is reversibly write-fenced (`quiescing`, `fenced`, etc.) and
+    /// may still abort back to `active`.
+    Fenced(String),
+}
+
+/// Take the shared community deletion lock and classify the community's write
+/// admission state inside `tx`.
+pub(crate) async fn check_community_write_guard(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
-) -> Result<()> {
+) -> Result<CommunityWriteGuard> {
     lock_community_deletion_shared(tx, community).await?;
     let state: Option<String> = sqlx::query_scalar(
         "SELECT deletion_state FROM communities WHERE id = $1 AND deleted_at IS NULL",
@@ -3873,12 +3887,25 @@ pub(crate) async fn guard_community_write(
     .bind(community.as_uuid())
     .fetch_optional(&mut **tx)
     .await?;
-    match state.as_deref() {
-        Some("active") => Ok(()),
-        Some(other) => Err(DbError::AccessDenied(format!(
+    Ok(match state.as_deref() {
+        Some("active") => CommunityWriteGuard::Active,
+        Some(other) => CommunityWriteGuard::Fenced(other.to_string()),
+        None => CommunityWriteGuard::MissingOrTombstoned,
+    })
+}
+
+/// Guard an admitted community write transaction, returning an error if the
+/// community is not active.
+pub(crate) async fn guard_community_write(
+    tx: &mut Transaction<'_, Postgres>,
+    community: CommunityId,
+) -> Result<()> {
+    match check_community_write_guard(tx, community).await? {
+        CommunityWriteGuard::Active => Ok(()),
+        CommunityWriteGuard::Fenced(other) => Err(DbError::AccessDenied(format!(
             "community {community} is write-fenced ({other})"
         ))),
-        None => Err(DbError::AccessDenied(format!(
+        CommunityWriteGuard::MissingOrTombstoned => Err(DbError::AccessDenied(format!(
             "community {community} is missing or tombstoned"
         ))),
     }

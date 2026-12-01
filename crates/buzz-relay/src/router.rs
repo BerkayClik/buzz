@@ -26,7 +26,7 @@ use tower_http::trace::TraceLayer;
 use crate::access::{AuthMethod, AuthResult};
 use crate::api;
 use crate::audio;
-use crate::connection::handle_connection;
+use crate::connection::handle_connection_with_permit;
 use crate::metrics::track_metrics;
 use crate::nip11::{nip11_response, relay_info_handler};
 use crate::nip_fi_core::http_denial;
@@ -927,18 +927,6 @@ async fn nip11_or_ws_handler(
         }
     };
 
-    // NIP-FI §Deferred actions: read the WebSocket admission's time from the
-    // durable storage clock NO LATER THAN the deny-set check (and root
-    // connection lifetime L at that same instant). [FI-TRACE-DEFERRED-ACTIONS]
-    let ws_admission_time = if nip_fi_assertion.is_some() {
-        match crate::nip_fi_http::sample_deferred_admission_time(&state).await {
-            Ok(t) => t,
-            Err(class) => return http_denial(class).into_response(),
-        }
-    } else {
-        None
-    };
-
     // S4 deny-map early-bounce check: runs after assertion validation, before bind_community.
     //
     // This is an OPTIMIZATION (early HTTP bounce), not the correctness mechanism.
@@ -1076,22 +1064,38 @@ async fn nip11_or_ws_handler(
             if state.shutting_down.load(Ordering::Relaxed) {
                 return (StatusCode::SERVICE_UNAVAILABLE, "relay restarting").into_response();
             }
-            // Capture the upgrade instant here — before the on_upgrade callback
-            // fires — so the NIP-FI session partition is rooted at the HTTP
-            // handshake, not the post-community-active-check instant.
-            // Under NIP-FI §Deferred actions, reuse the durable-storage instant
-            // sampled before the deny-set check (or sample now for the late h2
-            // / post-bind upgrade path, before handlers/auth.rs's deny check).
+            // Acquire the connection slot before sampling the durable storage
+            // clock so connection-limit refusals during a reconnect storm do
+            // not touch the writer pool.
+            let Ok(conn_permit) = state.conn_semaphore.clone().try_acquire_owned() else {
+                tracing::warn!(
+                    peer_addr = %addr,
+                    client_ip = client_ip.map(tracing::field::display),
+                    "Connection limit reached, rejecting"
+                );
+                crate::access::CloseLine::open(
+                    uuid::Uuid::new_v4(),
+                    tenant.community(),
+                    addr,
+                    client_ip,
+                )
+                .refused("connection_limit");
+                return (StatusCode::SERVICE_UNAVAILABLE, "connection limit reached")
+                    .into_response();
+            };
+            // Capture the upgrade instant here — after every cheap refusal
+            // (early deny-map bounce, shutdown, connection limit) and before
+            // `on_upgrade` and the normative deny-set check in `handlers/auth.rs`
+            // — so the NIP-FI session partition is rooted at the storage clock
+            // instant no later than the deny-set check.
             // [FI-TRACE-LEASE-BOUND, FI-TRACE-DEFERRED-ACTIONS]
-            let ws_admission_time = match (nip_fi_assertion.is_some(), ws_admission_time) {
-                (true, Some(t)) => Some(t),
-                (true, None) => {
-                    match crate::nip_fi_http::sample_deferred_admission_time(&state).await {
-                        Ok(t) => t,
-                        Err(class) => return http_denial(class).into_response(),
-                    }
+            let ws_admission_time = if nip_fi_assertion.is_some() {
+                match crate::nip_fi_http::sample_deferred_admission_time(&state).await {
+                    Ok(t) => t,
+                    Err(class) => return http_denial(class).into_response(),
                 }
-                (false, _) => None,
+            } else {
+                None
             };
             let connection_time = ws_admission_time
                 .and_then(|(s, n)| chrono::DateTime::<chrono::Utc>::from_timestamp(s, n as u32))
@@ -1107,7 +1111,7 @@ async fn nip11_or_ws_handler(
             });
             limit_relay_websocket(ws, max_frame_bytes)
                 .on_upgrade(move |socket| {
-                    handle_connection(
+                    handle_connection_with_permit(
                         socket,
                         state,
                         addr,
@@ -1117,6 +1121,7 @@ async fn nip11_or_ws_handler(
                         shadow,
                         shadow_line,
                         connection_time,
+                        Some(conn_permit),
                     )
                 })
                 .into_response()

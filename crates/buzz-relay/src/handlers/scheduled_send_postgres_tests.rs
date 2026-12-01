@@ -75,6 +75,12 @@ pub(super) async fn bench_with(
     let switches = Arc::new(Switches::default());
     switches.set(ACCEPTING_FLAG, true);
     switch(&mut f.state, &switches);
+    {
+        let state = Arc::get_mut(&mut f.state).expect("fresh fixture state is unique");
+        let mut config = (*state.config).clone();
+        config.relay_private_key = Some(state.relay_keypair.secret_key().to_secret_hex());
+        state.config = Arc::new(config);
+    }
     configure(
         Arc::get_mut(&mut f.state).expect("fresh fixture state is unique"),
         &f.tenant,
@@ -423,10 +429,51 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
     let big_instr = b.sealed(&big_addr, 1, due, b.now, &inner_json);
     assert_eq!(b.submit(&big_instr).await, Ok(String::new()));
 
-    // Above 384 KiB MUST be rejected.
+    // Above 384 KiB MUST be rejected at NIP-SL check 4 (`invalid: malformed
+    // instruction`), after check 3 (stale `created_at` fires first even when
+    // content exceeds `MAX_CONTENT_LEN`).
     let over_cap = "x".repeat(MAX_CONTENT_LEN + 1);
     let over_instr = b.sealed(&new_address(), 1, due, b.now, &over_cap);
-    assert!(b.submit(&over_instr).await.is_err());
+    assert_eq!(
+        b.submit(&over_instr).await,
+        Err("invalid: malformed instruction".to_string())
+    );
+    let stale_over_instr = b.sealed(&new_address(), 1, due, b.now - 3600, &over_cap);
+    assert_eq!(
+        b.submit(&stale_over_instr).await,
+        Err("invalid: event timestamp too far from server time".to_string())
+    );
+
+    // An inner message exceeding the live 256 KiB content cap fails NIP-SL
+    // check 10 with `invalid: message: ...`, not `restricted: message: ...`.
+    let too_big_inner_body = "b".repeat(256 * 1024 + 1);
+    let too_big_inner = signed(&b.author, 9, due, &[&["h", &h]], &too_big_inner_body);
+    let too_big_inner_json = serde_json::to_string(&too_big_inner).expect("json");
+    assert!(too_big_inner_json.len() <= MAX_CONTENT_LEN);
+    let too_big_instr = b.sealed(&new_address(), 1, due, b.now, &too_big_inner_json);
+    let err = b
+        .submit(&too_big_instr)
+        .await
+        .expect_err("inner >256 KiB must fail check 10");
+    assert!(
+        err.starts_with("invalid: message: "),
+        "check 10 validity failure must keep invalid: message: prefix, got {err}"
+    );
+
+    // Without a configured NIP-11 `self` key (`relay_private_key = None`),
+    // `accept()` refuses active instructions with `restricted: send later disabled`.
+    let b_no_key = bench_with(|state, _| {
+        let mut config = (*state.config).clone();
+        config.relay_private_key = None;
+        state.config = Arc::new(config);
+    })
+    .await;
+    assert_eq!(
+        b_no_key
+            .submit(&b_no_key.active(&new_address(), 1, b_no_key.now + 3600, b_no_key.now))
+            .await,
+        Err("restricted: send later disabled".to_string())
+    );
 
     // Fail-closed when a NIP-FI deferred admission has `admission_time: None`.
     let assertion = buzz_auth::VerifiedAssertion::new_for_test(b.author.public_key());

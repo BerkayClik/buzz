@@ -47,12 +47,17 @@ async fn schedule(b: &Bench, message: &Event) -> String {
 
 /// One pass of the release loop at `now`.
 async fn pass(state: &Arc<AppState>, now: i64) {
-    release_due(state, &move || now)
-        .await
-        .expect("release pass");
-    publish_cancellations(state, now)
+    let _ = publish_cancellations(state, now)
         .await
         .expect("cancellation statuses");
+    let release_work = release_due(state, &move || now)
+        .await
+        .expect("release pass");
+    if release_work {
+        let _ = publish_cancellations(state, now)
+            .await
+            .expect("post-release cancellation statuses");
+    }
 }
 
 /// How the schedule at `address` ended, from its stored status: the status,
@@ -218,9 +223,13 @@ async fn a_change_and_a_release_cannot_both_win() {
         .expect("a second relay state");
     switch(&mut other_process, &b.switches);
     let (due, moved) = (b.now + 3600, b.now + 7200);
-    Arc::get_mut(&mut other_process)
-        .expect("the test owns its state")
-        .relay_keypair = b.f.state.relay_keypair.clone();
+    {
+        let other = Arc::get_mut(&mut other_process).expect("the test owns its state");
+        other.relay_keypair = b.f.state.relay_keypair.clone();
+        let mut cfg = (*other.config).clone();
+        cfg.relay_private_key = b.f.state.config.relay_private_key.clone();
+        other.config = Arc::new(cfg);
+    }
 
     // One concurrent cross-process cancel-vs-release round (the DB suite runs
     // the 16-round concurrency stress loop).
@@ -633,4 +642,242 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         Some("failed:not_permitted".to_string())
     );
     assert!(stored(&b3, &[&msg3]).await.is_empty());
+}
+
+/// Two releases racing for the same pending generation after a claim hold lapses
+/// mid-publish must post the message once and emit exactly one `sent` status.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn two_releases_racing_after_hold_lapses_post_message_once() {
+    let b = bench().await;
+    let due = b.now + 86_400;
+    let message = note(&b, b.channel, due, "race after hold lapse", &[]);
+    let address = schedule(&b, &message).await;
+    let author_bytes = b.author.public_key().to_bytes();
+    let sched = PendingSchedule {
+        author: &author_bytes,
+        schedule_id: &address,
+        generation: 1,
+    };
+
+    // Pod A claims at `due` (hold until `due + 5`); hold lapses by `due + 10`,
+    // so Pod B also claims and both reach `release_scheduled_message` concurrently.
+    assert!(b
+        .f
+        .state
+        .db
+        .claim_schedule(b.f.tenant.community(), &sched, due, due + 5)
+        .await
+        .expect("pod A claim"));
+    assert!(b
+        .f
+        .state
+        .db
+        .claim_schedule(b.f.tenant.community(), &sched, due + 10, due + 20)
+        .await
+        .expect("pod B claim after lapse"));
+
+    let status_a = super::scheduled_send::status_event(
+        &b.f.state.relay_keypair,
+        &b.author.public_key(),
+        &address,
+        1,
+        super::scheduled_send::Outcome::Sent(&message.id),
+        (due + 10) as u64,
+        super::scheduled_send::STATUS_RETENTION,
+    )
+    .expect("status A");
+    let status_b = super::scheduled_send::status_event(
+        &b.f.state.relay_keypair,
+        &b.author.public_key(),
+        &address,
+        1,
+        super::scheduled_send::Outcome::Sent(&message.id),
+        (due + 11) as u64,
+        super::scheduled_send::STATUS_RETENTION,
+    )
+    .expect("status B");
+    let rel_a = super::scheduled_release::Release {
+        schedule: sched,
+        status: &status_a,
+        now: due + 10,
+    };
+    let rel_b = super::scheduled_release::Release {
+        schedule: sched,
+        status: &status_b,
+        now: due + 11,
+    };
+
+    let (res_a, res_b) = tokio::join!(
+        super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, message.clone(), &rel_a,),
+        super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, message.clone(), &rel_b,),
+    );
+    let a_accepted = res_a.expect("racer A").accepted;
+    let b_accepted = res_b.expect("racer B").accepted;
+    assert_ne!(
+        a_accepted, b_accepted,
+        "exactly one racing release may win the pending transition"
+    );
+    assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
+    let statuses =
+        b.f.state
+            .db
+            .query_events(&EventQuery {
+                kinds: Some(vec![KIND_SCHEDULE_STATUS as i32]),
+                d_tag: Some(format!("{}:{address}", b.author.public_key().to_hex())),
+                ..EventQuery::for_community(b.f.tenant.community())
+            })
+            .await
+            .expect("query statuses");
+    assert_eq!(statuses.len(), 1, "only one sent status must be stored");
+    assert_eq!(
+        outcome(&b, &address).await,
+        Some(format!("sent:{}", message.id.to_hex()))
+    );
+}
+
+/// A transient storage failure during `release()` must defer the schedule
+/// instead of ending it as `failed: rejected`; once storage recovers, a later
+/// pass delivers the message.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn transient_error_during_release_defers_instead_of_failing() {
+    let b = bench().await;
+    let due = b.now + 86_500;
+    let message = note(&b, b.channel, due, "survives transient db outage", &[]);
+    let address = schedule(&b, &message).await;
+
+    let due_rows =
+        b.f.state
+            .db
+            .due_schedules(due, None, 100)
+            .await
+            .expect("due schedules");
+    let due_row = due_rows
+        .into_iter()
+        .find(|r| r.community_id == b.f.tenant.community() && r.schedule_id == address)
+        .expect("scheduled row is due");
+
+    // Simulate a transient DB failure with a closed pool on a cloned AppState.
+    let closed_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy(&b.f.state.config.database_url)
+        .expect("lazy pool");
+    closed_pool.close().await;
+    let mut degraded = (*b.f.state).clone();
+    degraded.db = buzz_db::Db::from_pool(closed_pool);
+    let degraded = Arc::new(degraded);
+
+    let err = release(&degraded, &due_row, due)
+        .await
+        .expect_err("closed DB must defer release");
+    assert!(
+        err.contains("database error"),
+        "expected transient database error, got: {err}"
+    );
+    // Schedule remains pending with no failure status.
+    let head =
+        b.f.state
+            .db
+            .schedule_head(
+                b.f.tenant.community(),
+                &b.author.public_key().to_bytes(),
+                &address,
+            )
+            .await
+            .expect("head")
+            .expect("still exists");
+    assert_eq!(head.state, "pending");
+    assert_eq!(outcome(&b, &address).await, None);
+    assert!(stored(&b, &[&message]).await.is_empty());
+
+    // Once healthy, releasing the due schedule succeeds normally.
+    release(&b.f.state, &due_row, due + 10)
+        .await
+        .expect("release after recovery");
+    assert_eq!(
+        outcome(&b, &address).await,
+        Some(format!("sent:{}", message.id.to_hex()))
+    );
+    assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
+}
+
+/// When NIP-FI evaluates (`Enforce` or `Shadow`) with `BUZZ_NIP_FI_DEFERRED_ACTIONS=false`,
+/// `is_enabled()` is false and `release()` must NOT release pending sends
+/// (even when the community's Send Later flags are enabled). Likewise when
+/// `relay_private_key` is unset, neither release nor status signing runs.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deferred_actions_off_blocks_release_while_nip_fi_evaluates() {
+    let b = bench().await;
+    let due = b.now + 86_600;
+    let message = note(
+        &b,
+        b.channel,
+        due,
+        "must not release without deferred actions",
+        &[],
+    );
+    let address = schedule(&b, &message).await;
+    let due_row =
+        b.f.state
+            .db
+            .due_schedules(due, None, 100)
+            .await
+            .expect("due schedules")
+            .into_iter()
+            .find(|r| r.community_id == b.f.tenant.community() && r.schedule_id == address)
+            .expect("scheduled row is due");
+
+    // 1. NIP-FI Enforce with deferred_actions_enabled = false blocks release.
+    let mut cfg_off = (*b.f.state.config).clone();
+    cfg_off.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+    cfg_off.nip_fi.deferred_actions_enabled = false;
+    let mut state_off = (*b.f.state).clone();
+    state_off.config = Arc::new(cfg_off);
+    let state_off = Arc::new(state_off);
+    assert!(!super::scheduled_send::is_enabled(
+        &state_off,
+        b.f.tenant.community()
+    ));
+    release(&state_off, &due_row, due)
+        .await
+        .expect("release with deferred off");
+    assert!(stored(&b, &[&message]).await.is_empty());
+    assert_eq!(outcome(&b, &address).await, None);
+
+    // 2. Unset relay_private_key also blocks release and status signing.
+    let mut cfg_no_key = (*b.f.state.config).clone();
+    cfg_no_key.relay_private_key = None;
+    let mut state_no_key = (*b.f.state).clone();
+    state_no_key.config = Arc::new(cfg_no_key);
+    let state_no_key = Arc::new(state_no_key);
+    assert!(!super::scheduled_send::is_enabled(
+        &state_no_key,
+        b.f.tenant.community()
+    ));
+    release(&state_no_key, &due_row, due)
+        .await
+        .expect("release without key");
+    assert!(stored(&b, &[&message]).await.is_empty());
+
+    // 3. Re-enabling deferred actions with the configured key releases normally.
+    let mut cfg_on = (*b.f.state.config).clone();
+    cfg_on.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+    cfg_on.nip_fi.deferred_actions_enabled = true;
+    let mut state_on = (*b.f.state).clone();
+    state_on.config = Arc::new(cfg_on);
+    let state_on = Arc::new(state_on);
+    assert!(super::scheduled_send::is_enabled(
+        &state_on,
+        b.f.tenant.community()
+    ));
+    release(&state_on, &due_row, due)
+        .await
+        .expect("release with deferred on");
+    assert_eq!(
+        outcome(&b, &address).await,
+        Some(format!("sent:{}", message.id.to_hex()))
+    );
+    assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
 }

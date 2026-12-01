@@ -502,7 +502,9 @@ Relay-owned write APIs provide the supported mutation path for tenant data:
   issuer disconnect and cancel matching pending scheduled sends across all
   communities in one atomic transaction. It admits every affected community
   through `AdmittedTx::try_admit` in ascending `community_id` order under the
-  exclusive issuer lock and skips fenced communities.
+  exclusive issuer lock, skips permanently tombstoned or missing communities,
+  and rolls back (failing closed) if any affected community is reversibly
+  write-fenced (`quiescing`/`fenced`).
   The universal per-table write-fence triggers and their functions have been
   retired after writer coverage and fleet gates. New tenant-owned tables rely
   on this admission alone.

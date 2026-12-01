@@ -180,6 +180,11 @@ async fn disconnect_with_capacity(
                 {
                     Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded { .. }) => {}
                     Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {
+                        metrics::counter!(
+                            "buzz_nip_fi_deferred_disconnect_failures_total",
+                            "reason" => "capacity"
+                        )
+                        .increment(1);
                         warn!("nip-fi disconnect: deferred disconnect record capacity exceeded — no sessions closed");
                         return plain_response(
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -187,6 +192,11 @@ async fn disconnect_with_capacity(
                         );
                     }
                     Err(e) => {
+                        metrics::counter!(
+                            "buzz_nip_fi_deferred_disconnect_failures_total",
+                            "reason" => "storage"
+                        )
+                        .increment(1);
                         warn!(
                             "nip-fi disconnect: failed to commit deferred disconnect record: {e}"
                         );
@@ -7183,15 +7193,39 @@ return 'claimed'
                 );
 
                 // (2) Second disconnect hits per-issuer capacity 1: 503 "disconnect not recorded\n",
-                // leaves conn2 OPEN and s3 PENDING.
+                // leaves conn2 OPEN and s3 PENDING, and increments the failure counter.
                 let second_hex = second_target.public_key().to_hex();
                 let token2 =
                     super::mint_token(&second_hex, 120, serde_json::json!({ "iss": &issuer }));
-                let resp2 = send_disconnect(Arc::clone(&state), token2, second_hex).await;
+                let recorder = metrics_util::debugging::DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                let resp2 = {
+                    let _guard = metrics::set_default_local_recorder(&recorder);
+                    send_disconnect(Arc::clone(&state), token2, second_hex).await
+                };
                 assert_eq!(
                     resp2.status(),
                     StatusCode::SERVICE_UNAVAILABLE,
                     "mode={mode:?}"
+                );
+                let cap_count: u64 = snapshotter
+                    .snapshot()
+                    .into_vec()
+                    .into_iter()
+                    .filter(|(k, ..)| {
+                        k.key().name() == "buzz_nip_fi_deferred_disconnect_failures_total"
+                            && k.key()
+                                .labels()
+                                .any(|l| l.key() == "reason" && l.value() == "capacity")
+                    })
+                    .filter_map(|(_, _, _, v)| match v {
+                        metrics_util::debugging::DebugValue::Counter(c) => Some(c),
+                        _ => None,
+                    })
+                    .sum();
+                assert_eq!(
+                    cap_count, 1,
+                    "503 AtCapacity must increment buzz_nip_fi_deferred_disconnect_failures_total{{reason=\"capacity\"}} (mode={mode:?})"
                 );
                 let body2 = axum::body::to_bytes(resp2.into_body(), 1024).await.unwrap();
                 assert_eq!(&body2[..], b"disconnect not recorded\n");

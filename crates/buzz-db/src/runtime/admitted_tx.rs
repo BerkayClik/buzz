@@ -84,6 +84,18 @@ struct StagedPushEvent {
     created_at: DateTime<Utc>,
 }
 
+/// Outcome of [`AdmittedTx::try_admit`].
+pub(crate) enum AdmitAttempt {
+    /// Community is active and its shared deletion lock is held on the transaction.
+    Admitted(AdmittedTx),
+    /// Community is missing or tombstoned (`deleted_at IS NOT NULL`) and can
+    /// never return to `active`.
+    MissingOrTombstoned(Transaction<'static, Postgres>),
+    /// Community is reversibly write-fenced (`quiescing` or `fenced`) and may
+    /// still abort back to `active`.
+    Fenced(Transaction<'static, Postgres>, crate::DbError),
+}
+
 impl AdmittedTx {
     /// Take the shared community admission lock on `tx` and wrap it.
     pub(crate) async fn admit(
@@ -92,32 +104,45 @@ impl AdmittedTx {
         community: CommunityId,
     ) -> Result<Self> {
         match Self::try_admit(tx, store, community).await? {
-            Ok(admitted) => Ok(admitted),
-            Err((_, err)) => Err(err),
+            AdmitAttempt::Admitted(admitted) => Ok(admitted),
+            AdmitAttempt::MissingOrTombstoned(_) => Err(crate::DbError::AccessDenied(format!(
+                "community {community} is missing or tombstoned"
+            ))),
+            AdmitAttempt::Fenced(_, err) => Err(err),
         }
     }
 
-    /// Take the shared community admission lock on `tx` and wrap it, returning
-    /// `Ok(Err((tx, err)))` if `community` is fenced or deleted so the
-    /// multi-community NIP-FI deferred-action disconnect transaction
-    /// (`ARCHITECTURE.md` § *Supported Writer Contract*, `docs/nips/NIP-FI.md`
-    /// § *Deferred actions*) can admit affected communities in ascending
-    /// `community_id` order, skip fenced ones, and commit atomically.
+    /// Take the shared community admission lock on `tx` and classify the
+    /// community's lifecycle state so the multi-community NIP-FI deferred-action
+    /// disconnect transaction (`ARCHITECTURE.md` § *Supported Writer Contract*,
+    /// `docs/nips/NIP-FI.md` § *Deferred actions*) can admit affected
+    /// communities in ascending `community_id` order, skip permanently
+    /// tombstoned/missing communities, and fail closed on reversibly fenced
+    /// (`quiescing`/`fenced`) communities.
     pub(crate) async fn try_admit(
         mut tx: Transaction<'static, Postgres>,
-        store: &DeletionStore,
+        _store: &DeletionStore,
         community: CommunityId,
-    ) -> Result<std::result::Result<Self, (Transaction<'static, Postgres>, crate::DbError)>> {
-        match store.guard_transaction(&mut tx, community).await {
-            Ok(()) => Ok(Ok(Self {
+    ) -> Result<AdmitAttempt> {
+        match crate::store::deletion::check_community_write_guard(&mut tx, community).await? {
+            crate::store::deletion::CommunityWriteGuard::Active => {
+                Ok(AdmitAttempt::Admitted(Self {
+                    tx,
+                    community,
+                    ttl_refresh_channels: BTreeSet::new(),
+                    push_enqueue: None,
+                    push_events: Vec::new(),
+                }))
+            }
+            crate::store::deletion::CommunityWriteGuard::MissingOrTombstoned => {
+                Ok(AdmitAttempt::MissingOrTombstoned(tx))
+            }
+            crate::store::deletion::CommunityWriteGuard::Fenced(state) => Ok(AdmitAttempt::Fenced(
                 tx,
-                community,
-                ttl_refresh_channels: BTreeSet::new(),
-                push_enqueue: None,
-                push_events: Vec::new(),
-            })),
-            Err(err @ crate::DbError::AccessDenied(_)) => Ok(Err((tx, err))),
-            Err(err) => Err(err),
+                crate::DbError::AccessDenied(format!(
+                    "community {community} is write-fenced ({state})"
+                )),
+            )),
         }
     }
 

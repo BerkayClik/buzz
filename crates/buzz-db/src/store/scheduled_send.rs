@@ -30,8 +30,6 @@ pub struct ScheduleHead {
     pub instruction_id: Vec<u8>,
     /// That instruction's `created_at`.
     pub instruction_created_at: i64,
-    /// Whether that instruction is still stored in `events`.
-    pub instruction_stored: bool,
 }
 
 /// NIP-FI admission metadata carried by a deferred-action instruction.
@@ -118,6 +116,23 @@ pub enum DisconnectRecordOutcome {
     /// Recording would exceed the per-issuer disconnect record bound; nothing
     /// was committed or cancelled.
     AtCapacity,
+}
+
+/// Summary of [`Db::withdraw_all_pending_schedules`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WithdrawPendingReport {
+    /// Pending sends cancelled as `cancelled`/`withdrawn`.
+    pub cancelled: u64,
+    /// Communities in which at least one pending send was cancelled.
+    pub communities: u64,
+    /// Pending sends still present in non-tombstoned communities (for example,
+    /// a community currently quiescing or fenced for deletion). Must be `0`
+    /// before rolling back to a relay release that does not enforce NIP-FI
+    /// §Deferred actions.
+    pub remaining_pending: u64,
+    /// Cancelled sends in active communities still waiting for a relay process
+    /// to publish their `kind:30361` status.
+    pub awaiting_status: u64,
 }
 
 impl InstructionOutcome {
@@ -213,7 +228,6 @@ fn head_from_row(row: &sqlx::postgres::PgRow) -> Result<ScheduleHead> {
         state: row.try_get("state")?,
         instruction_id: row.try_get("instruction_id")?,
         instruction_created_at: row.try_get("instruction_created_at")?,
-        instruction_stored: row.try_get("instruction_stored")?,
     })
 }
 
@@ -407,7 +421,7 @@ async fn write_instruction(
     lock_author_schedules(tx, &author).await?;
 
     let head = sqlx::query(
-        "SELECT generation, state, instruction_id, instruction_created_at, instruction_stored \
+        "SELECT generation, state, instruction_id, instruction_created_at \
          FROM scheduled_sends \
          WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
          FOR UPDATE",
@@ -609,6 +623,8 @@ pub enum CancelTarget<'a> {
         /// Optional `iat` cutoff in seconds (`None` = whole key).
         revoke_through: Option<i64>,
     },
+    /// Every pending schedule in the community (operator rollback withdrawal).
+    All,
 }
 
 /// Cancel the pending schedules `target` selects, in the caller's transaction,
@@ -629,7 +645,7 @@ pub async fn cancel_schedules_in_transaction(
             sqlx::query(
                 "UPDATE scheduled_sends \
              SET state = 'cancelled', reason = $3, channel_id = NULL, \
-                 ended_at = $4, instruction_stored = false \
+                 claimed_until = NULL, ended_at = $4, instruction_stored = false \
              WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
              RETURNING instruction_id, instruction_created_at",
             )
@@ -644,7 +660,7 @@ pub async fn cancel_schedules_in_transaction(
             sqlx::query(
                 "UPDATE scheduled_sends \
              SET state = 'cancelled', reason = $3, channel_id = NULL, \
-                 ended_at = $4, instruction_stored = false \
+                 claimed_until = NULL, ended_at = $4, instruction_stored = false \
              WHERE community_id = $1 AND state = 'pending' AND channel_id = $2 \
              RETURNING instruction_id, instruction_created_at",
             )
@@ -663,7 +679,7 @@ pub async fn cancel_schedules_in_transaction(
             sqlx::query(
                 "UPDATE scheduled_sends \
              SET state = 'cancelled', reason = $5, channel_id = NULL, \
-                 ended_at = $6, instruction_stored = false \
+                 claimed_until = NULL, ended_at = $6, instruction_stored = false \
              WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
                AND (author = $3 OR owner = $3) \
                AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0)) \
@@ -673,6 +689,20 @@ pub async fn cancel_schedules_in_transaction(
             .bind(issuer)
             .bind(target.as_slice())
             .bind(revoke_through)
+            .bind(reason)
+            .bind(now)
+            .fetch_all(tx.conn())
+            .await?
+        }
+        CancelTarget::All => {
+            sqlx::query(
+                "UPDATE scheduled_sends \
+             SET state = 'cancelled', reason = $2, channel_id = NULL, \
+                 claimed_until = NULL, ended_at = $3, instruction_stored = false \
+             WHERE community_id = $1 AND state = 'pending' \
+             RETURNING instruction_id, instruction_created_at",
+            )
+            .bind(community)
             .bind(reason)
             .bind(now)
             .fetch_all(tx.conn())
@@ -723,15 +753,20 @@ async fn expire_in_transaction(
         "DELETE FROM scheduled_sends WHERE community_id = $1 AND ended_at <= $2 \
            AND (status_created_at IS NULL OR status_created_at <= $2) \
            AND NOT (state = 'cancelled' AND status_id IS NULL) \
-         RETURNING instruction_id, instruction_created_at, status_id, status_created_at",
+         RETURNING instruction_id, instruction_created_at, instruction_stored, \
+                   status_id, status_created_at",
     )
     .bind(community.as_uuid())
     .bind(status_cutoff)
     .fetch_all(tx.conn())
     .await?;
     delete_instruction_rows(tx, &erased).await?;
-    delete_instruction_rows(tx, &removed).await?;
     for row in &removed {
+        if row.try_get::<bool, _>("instruction_stored")? {
+            let id: Vec<u8> = row.try_get("instruction_id")?;
+            let created_at: i64 = row.try_get("instruction_created_at")?;
+            delete_schedule_event(tx, KIND_SCHEDULE_INSTRUCTION, &id, created_at).await?;
+        }
         let status: Option<Vec<u8>> = row.try_get("status_id")?;
         let created_at: Option<i64> = row.try_get("status_created_at")?;
         if let (Some(id), Some(created_at)) = (status, created_at) {
@@ -754,8 +789,8 @@ impl Db {
             crate::observability::acquire_writer(&self.pool, WriterOperation::Authorization)
                 .await?;
         sqlx::query(
-            "SELECT generation, state, instruction_id, instruction_created_at, \
-                    instruction_stored FROM scheduled_sends \
+            "SELECT generation, state, instruction_id, instruction_created_at \
+             FROM scheduled_sends \
              WHERE community_id = $1 AND author = $2 AND schedule_id = $3",
         )
         .bind(community.as_uuid())
@@ -953,10 +988,12 @@ impl Db {
         Ok(ended)
     }
 
-    /// Schedules the relay cancelled whose status is not stored yet.
+    /// Schedules the relay cancelled whose status is not stored yet and that
+    /// no process currently holds a claim on.
     #[datastore_span(name = "schedules_awaiting_status", system = "postgresql")]
     pub async fn schedules_awaiting_status(
         &self,
+        now: i64,
         limit: i64,
     ) -> Result<Vec<UnpublishedCancellation>> {
         let mut conn =
@@ -966,8 +1003,10 @@ impl Db {
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
              WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                AND s.state = 'cancelled' AND s.status_id IS NULL \
-             ORDER BY s.not_before LIMIT $1",
+               AND (s.claimed_until IS NULL OR s.claimed_until <= $1) \
+             ORDER BY s.not_before LIMIT $2",
         )
+        .bind(now)
         .bind(limit)
         .fetch_all(&mut *conn)
         .await?;
@@ -985,6 +1024,41 @@ impl Db {
                 })
             })
             .collect()
+    }
+
+    /// Claim an unpublished cancellation row until `until` so only one relay
+    /// process signs and stores its `kind:30361` status at a time.
+    #[datastore_span(name = "claim_cancellation_status", system = "postgresql")]
+    pub async fn claim_cancellation_status(
+        &self,
+        community: CommunityId,
+        author: &[u8],
+        schedule_id: &str,
+        now: i64,
+        until: i64,
+    ) -> Result<bool> {
+        let mut tx = crate::begin_community_event_write_transaction(
+            &self.pool,
+            community,
+            WriterOperation::Maintenance,
+        )
+        .await?;
+        let claimed = sqlx::query(
+            "UPDATE scheduled_sends SET claimed_until = $5 \
+             WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
+               AND state = 'cancelled' AND status_id IS NULL \
+               AND (claimed_until IS NULL OR claimed_until <= $4)",
+        )
+        .bind(community.as_uuid())
+        .bind(author)
+        .bind(schedule_id)
+        .bind(now)
+        .bind(until)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(claimed == 1)
     }
 
     /// Store the status of a schedule the relay cancelled. Returns `false`
@@ -1185,10 +1259,19 @@ impl Db {
         for community_uuid in communities {
             let community = CommunityId::from_uuid(community_uuid);
             let mut admitted = match AdmittedTx::try_admit(tx, &deletion_store, community).await? {
-                Ok(admitted) => admitted,
-                Err((returned_tx, _)) => {
+                crate::runtime::AdmitAttempt::Admitted(admitted) => admitted,
+                crate::runtime::AdmitAttempt::MissingOrTombstoned(returned_tx) => {
+                    // Tombstoned or deleted communities can never transition back
+                    // to `active`, so their pending sends can never be released.
                     tx = returned_tx;
                     continue;
+                }
+                crate::runtime::AdmitAttempt::Fenced(returned_tx, err) => {
+                    // A quiescing or fenced community may still abort deletion and
+                    // return to `active`. NIP-FI requires cancelling in every
+                    // community before answering 200, so roll back and fail closed.
+                    returned_tx.rollback().await?;
+                    return Err(err);
                 }
             };
             let cancelled = cancel_schedules_in_transaction(
@@ -1210,6 +1293,97 @@ impl Db {
         Ok(DisconnectRecordOutcome::Recorded {
             cancelled: total_cancelled,
         })
+    }
+
+    /// Operator rollback primitive (NIP-FI §Deferred actions, NIP-SL §Status):
+    /// cancel every pending scheduled send across all active communities with
+    /// reason `withdrawn` and erase their stored instructions.
+    ///
+    /// Permanently tombstoned or missing communities are skipped. Reversibly
+    /// fenced/quiescing communities cannot be written; any pending rows left in
+    /// them are counted in [`WithdrawPendingReport::remaining_pending`] so the
+    /// operator refuses to roll back while deferred actions remain pending.
+    #[datastore_span(name = "withdraw_all_pending_schedules", system = "postgresql")]
+    pub async fn withdraw_all_pending_schedules(&self, now: i64) -> Result<WithdrawPendingReport> {
+        let mut conn =
+            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        let community_uuids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT community_id FROM scheduled_sends \
+             WHERE state = 'pending' \
+             ORDER BY community_id ASC",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        drop(conn);
+
+        let deletion_store = crate::store::deletion::DeletionStore::new(self.pool.clone());
+        let mut cancelled = 0u64;
+        let mut communities = 0u64;
+        for community_uuid in community_uuids {
+            let community = CommunityId::from_uuid(community_uuid);
+            let connection =
+                crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance)
+                    .await?;
+            let tx = sqlx::Transaction::begin(connection, None).await?;
+            match AdmittedTx::try_admit(tx, &deletion_store, community).await? {
+                crate::runtime::AdmitAttempt::Admitted(mut admitted) => {
+                    let n = cancel_schedules_in_transaction(
+                        &mut admitted,
+                        CancelTarget::All,
+                        "withdrawn",
+                        now,
+                    )
+                    .await?;
+                    admitted.commit().await?;
+                    if n > 0 {
+                        cancelled += n;
+                        communities += 1;
+                    }
+                }
+                crate::runtime::AdmitAttempt::MissingOrTombstoned(returned_tx)
+                | crate::runtime::AdmitAttempt::Fenced(returned_tx, _) => {
+                    returned_tx.rollback().await?;
+                }
+            }
+        }
+
+        let mut conn =
+            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        let remaining_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scheduled_sends s \
+             JOIN communities c ON c.id = s.community_id \
+             WHERE c.deleted_at IS NULL AND s.state = 'pending'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let awaiting_status: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scheduled_sends s \
+             JOIN communities c ON c.id = s.community_id \
+             WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
+               AND s.state = 'cancelled' AND s.status_id IS NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+
+        Ok(WithdrawPendingReport {
+            cancelled,
+            communities,
+            remaining_pending: remaining_pending.max(0) as u64,
+            awaiting_status: awaiting_status.max(0) as u64,
+        })
+    }
+
+    /// Return the IDs of all currently active, non-deleted communities.
+    #[datastore_span(name = "active_community_ids", system = "postgresql")]
+    pub async fn active_community_ids(&self) -> Result<Vec<CommunityId>> {
+        let mut conn =
+            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM communities WHERE deleted_at IS NULL AND deletion_state = 'active'",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(ids.into_iter().map(CommunityId::from_uuid).collect())
     }
 
     /// Apply the retention periods in every community that has something past

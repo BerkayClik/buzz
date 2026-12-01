@@ -9,17 +9,19 @@
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use buzz_auth::LimitType;
 use buzz_core::{StoredEvent, TenantContext};
 use buzz_db::scheduled_send::{CancelTarget, DueSchedule, PendingSchedule};
 use buzz_db::DbError;
+use futures_util::StreamExt;
 use nostr::{Event, PublicKey};
 use tracing::{error, warn};
 use uuid::Uuid;
 
 use super::ingest::{BanRefusal, ChannelWrite, IngestError};
+pub use super::scheduled_send::relay_can_run_send_later;
 use super::scheduled_send::{
     deliver, is_enabled, open_scheduled_message, parse_instruction, status_event,
     verify_scheduled_message_owner, Form, Instruction, Outcome, MAX_CONTENT_LEN, MAX_PENDING,
@@ -27,8 +29,11 @@ use super::scheduled_send::{
 };
 use crate::state::AppState;
 
-/// Time between passes over the due schedules.
+/// Time between passes over the due schedules when Send Later is active.
 const PASS_EVERY: Duration = Duration::from_secs(1);
+/// Time between passes when no active community has Send Later enabled and the
+/// last pass found no work.
+const IDLE_POLL_EVERY: Duration = Duration::from_secs(30);
 /// Initial pause after a failed pass; doubles on consecutive failures up to
 /// [`FAILED_PASS_MAX_PAUSE`].
 const FAILED_PASS_MIN_PAUSE: Duration = Duration::from_secs(2);
@@ -36,6 +41,12 @@ const FAILED_PASS_MIN_PAUSE: Duration = Duration::from_secs(2);
 const FAILED_PASS_MAX_PAUSE: Duration = Duration::from_secs(30);
 /// Schedules read at a time.
 const PAGE: i64 = 100;
+/// Bounded in-flight releases / status publications per pod so bursts (e.g. top
+/// of the hour) drain within `RELEASE_WINDOW` without saturating the writer pool.
+const RELEASE_CONCURRENCY: usize = 8;
+/// Short lease held while signing and storing a `missed` or `cancelled` status
+/// so multiple pods do not sign duplicate statuses for the same row.
+const STATUS_CLAIM_SECS: i64 = 15;
 /// Passes between retention sweeps.
 const RETENTION_EVERY: u32 = 600;
 /// A release that has to wait is tried again after as long as it has already
@@ -120,37 +131,84 @@ pub(crate) async fn store(
     Ok(Some((stored, inserted, snapshots)))
 }
 
-/// Pause before the next pass: [`PASS_EVERY`] after a healthy pass, or capped
-/// exponential backoff jittered down by up to 20% after consecutive failures
-/// so pods recovering from a shared DB outage do not retry in lockstep.
-fn next_pass_pause(consecutive_failures: u32, jitter_unit: f64) -> Duration {
+/// Pause before the next pass: [`PASS_EVERY`] after a healthy active pass,
+/// jittered [`IDLE_POLL_EVERY`] when no active community has Send Later enabled
+/// and the last pass found no work, or capped exponential backoff jittered down
+/// by up to 20% after consecutive failures so pods recovering from a shared DB
+/// outage do not retry in lockstep.
+fn next_pass_pause(consecutive_failures: u32, active: bool, jitter_unit: f64) -> Duration {
+    let jitter_scale = 1.0 - jitter_unit.clamp(0.0, 1.0) * 0.2;
     let base = match consecutive_failures {
-        0 => return PASS_EVERY,
+        0 if active => return PASS_EVERY,
+        0 => IDLE_POLL_EVERY,
         n => FAILED_PASS_MIN_PAUSE
             .saturating_mul(1u32 << (n - 1).min(16))
             .min(FAILED_PASS_MAX_PAUSE),
     };
-    base.mul_f64(1.0 - jitter_unit.clamp(0.0, 1.0) * 0.2)
+    base.mul_f64(jitter_scale)
+}
+
+async fn any_community_enabled(state: &AppState) -> Result<bool, DbError> {
+    if !relay_can_run_send_later(state) {
+        return Ok(false);
+    }
+    let communities = state.db.active_community_ids().await?;
+    Ok(communities
+        .into_iter()
+        .any(|community| is_enabled(state, community)))
 }
 
 /// Release due schedules until the process stops. Intended for `tokio::spawn`.
 pub async fn run(state: Arc<AppState>) {
+    if !relay_can_run_send_later(&state) {
+        return;
+    }
     // Spread pods across the poll interval on startup / rolling restart.
     tokio::time::sleep(PASS_EVERY.mul_f64(rand::random::<f64>())).await;
     let clock = || chrono::Utc::now().timestamp();
     let mut pass: u32 = 0;
     let mut consecutive_failures: u32 = 0;
+    let mut any_enabled = false;
+    let mut last_enabled_check: Option<Instant> = None;
     loop {
+        let should_refresh_enabled =
+            last_enabled_check.is_none_or(|t| t.elapsed() >= IDLE_POLL_EVERY);
+        let enabled_now = if should_refresh_enabled {
+            match any_community_enabled(&state).await {
+                Ok(enabled) => {
+                    any_enabled = enabled;
+                    last_enabled_check = Some(Instant::now());
+                    Ok(enabled)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(any_enabled)
+        };
         let retention = pass.is_multiple_of(RETENTION_EVERY);
         pass = pass.wrapping_add(1);
-        match run_pass(&state, &clock, retention).await {
-            Ok(()) => consecutive_failures = 0,
+        let active = match enabled_now {
+            Ok(enabled) => match run_pass(&state, &clock, retention).await {
+                Ok(had_work) => {
+                    consecutive_failures = 0;
+                    enabled || had_work
+                }
+                Err(e) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    error!(consecutive_failures, "scheduled send pass failed: {e}");
+                    false
+                }
+            },
             Err(e) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                error!(consecutive_failures, "scheduled send pass failed: {e}");
+                error!(
+                    consecutive_failures,
+                    "scheduled send community flag check failed: {e}"
+                );
+                false
             }
-        }
-        let pause = next_pass_pause(consecutive_failures, rand::random::<f64>());
+        };
+        let pause = next_pass_pause(consecutive_failures, active, rand::random::<f64>());
         tokio::time::sleep(pause).await;
     }
 }
@@ -159,9 +217,16 @@ async fn run_pass(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
     retention: bool,
-) -> Result<(), DbError> {
-    release_due(state, clock).await?;
-    publish_cancellations(state, clock()).await?;
+) -> Result<bool, DbError> {
+    // Publish pre-existing cancellation statuses ahead of due releases so
+    // cancellations do not wait behind a large burst of releases. If any
+    // releases ran, sweep once more so newly discovered cancellations (e.g.
+    // ban or channel deletion found at release) publish on the same tick.
+    let cancelled_work = publish_cancellations(state, clock()).await?;
+    let release_work = release_due(state, clock).await?;
+    if release_work {
+        let _ = publish_cancellations(state, clock()).await?;
+    }
     if retention {
         let now = clock();
         state
@@ -169,75 +234,116 @@ async fn run_pass(
             .expire_schedules(now - TEXT_RETENTION, now - STATUS_RETENTION)
             .await?;
     }
-    Ok(())
+    Ok(cancelled_work || release_work)
 }
 
 /// One pass over the schedules that are due at `clock()`.
+/// Returns whether any due schedules were found.
 pub(crate) async fn release_due(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     let mut after = None;
+    let mut had_work = false;
     loop {
         let page = state
             .db
             .due_schedules(clock(), after.as_ref(), PAGE)
             .await?;
-        for due in &page {
-            if let Err(reason) = release(state, due, clock()).await {
-                count("deferred");
-                warn!(community = %due.community_id, "scheduled send deferred: {reason}");
-            }
+        if !page.is_empty() {
+            had_work = true;
         }
+        futures_util::stream::iter(&page)
+            .for_each_concurrent(RELEASE_CONCURRENCY, |due| async move {
+                if let Err(reason) = release(state, due, clock()).await {
+                    count("deferred");
+                    warn!(community = %due.community_id, "scheduled send deferred: {reason}");
+                }
+            })
+            .await;
         if (page.len() as i64) < PAGE {
-            return Ok(());
+            return Ok(had_work);
         }
         after = page.into_iter().last();
     }
 }
 
 /// Store the status of each schedule the relay cancelled, up to one page.
-pub(crate) async fn publish_cancellations(state: &Arc<AppState>, now: i64) -> Result<(), DbError> {
-    for cancelled in state.db.schedules_awaiting_status(PAGE).await? {
-        let schedule = PendingSchedule {
-            author: &cancelled.author,
-            schedule_id: &cancelled.schedule_id,
-            generation: cancelled.generation,
-        };
-        let status = match status(state, &schedule, Outcome::Cancelled(&cancelled.reason), now) {
-            Ok(status) => status,
-            Err(reason) => {
-                warn!(community = %cancelled.community_id, "schedule status deferred: {reason}");
-                continue;
-            }
-        };
-        match state
-            .db
-            .store_cancellation_status(
-                cancelled.community_id,
-                schedule.author,
-                schedule.schedule_id,
-                &status,
-            )
-            .await
-        {
-            Ok(true) => {
-                let tenant =
-                    TenantContext::resolved(cancelled.community_id, cancelled.host.clone());
-                deliver(&tenant, state, &status).await;
-                count("cancelled");
-            }
-            Ok(false) => {}
-            Err(error) => {
-                warn!(
-                    community = %cancelled.community_id,
-                    "schedule status deferred: {}",
-                    db_err(error)
-                );
-            }
-        }
+/// Returns whether any unpublished cancellations were found.
+pub(crate) async fn publish_cancellations(
+    state: &Arc<AppState>,
+    now: i64,
+) -> Result<bool, DbError> {
+    if state.config.relay_private_key.is_none() {
+        return Ok(false);
     }
-    Ok(())
+    let rows = state.db.schedules_awaiting_status(now, PAGE).await?;
+    let had_work = !rows.is_empty();
+    futures_util::stream::iter(rows)
+        .for_each_concurrent(RELEASE_CONCURRENCY, |cancelled| async move {
+            match state
+                .db
+                .claim_cancellation_status(
+                    cancelled.community_id,
+                    &cancelled.author,
+                    &cancelled.schedule_id,
+                    now,
+                    now + STATUS_CLAIM_SECS,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    warn!(
+                        community = %cancelled.community_id,
+                        "schedule status claim deferred: {}",
+                        db_err(error)
+                    );
+                    return;
+                }
+            }
+            let schedule = PendingSchedule {
+                author: &cancelled.author,
+                schedule_id: &cancelled.schedule_id,
+                generation: cancelled.generation,
+            };
+            let status = match status(state, &schedule, Outcome::Cancelled(&cancelled.reason), now)
+            {
+                Ok(status) => status,
+                Err(reason) => {
+                    warn!(community = %cancelled.community_id, "schedule status deferred: {reason}");
+                    return;
+                }
+            };
+            match state
+                .db
+                .store_cancellation_status(
+                    cancelled.community_id,
+                    schedule.author,
+                    schedule.schedule_id,
+                    &status,
+                )
+                .await
+            {
+                Ok(true) => {
+                    let tenant =
+                        TenantContext::resolved(cancelled.community_id, cancelled.host.clone());
+                    deliver(&tenant, state, &status).await;
+                    count("cancelled");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        community = %cancelled.community_id,
+                        "schedule status deferred: {}",
+                        db_err(error)
+                    );
+                }
+            }
+        })
+        .await;
+    Ok(had_work)
 }
 
 /// Sign the status of `schedule`.
@@ -293,6 +399,29 @@ async fn end_unsent(
     Ok(())
 }
 
+/// Return the transient error reason if `error` represents a retryable runtime
+/// or storage failure rather than a permanent policy/validity refusal.
+///
+/// `check_channel_membership` and several ingest helpers return database errors
+/// as `"error: ..."` strings wrapped in `IngestError::Rejected` or
+/// `IngestError::AuthFailed`; treating those as transient prevents a recovered
+/// database blip from turning into a permanent `failed: rejected` status.
+fn transient_ingest_error(error: &IngestError) -> Option<&str> {
+    match error {
+        IngestError::Internal(reason) => Some(reason.as_str()),
+        IngestError::Rejected(reason) | IngestError::AuthFailed(reason)
+            if reason.starts_with("error:") =>
+        {
+            Some(reason.as_str())
+        }
+        IngestError::Ban {
+            refusal: BanRefusal::Unavailable,
+            ..
+        } => Some("restriction state unavailable"),
+        _ => None,
+    }
+}
+
 /// Take up one due schedule: send its message, end it unsent, or leave it for
 /// a later pass.
 pub(super) async fn release(
@@ -300,6 +429,9 @@ pub(super) async fn release(
     due: &DueSchedule,
     now: i64,
 ) -> Result<(), String> {
+    if state.config.relay_private_key.is_none() {
+        return Ok(());
+    }
     let community = due.community_id;
     let tenant = TenantContext::resolved(community, due.host.clone());
     let schedule = PendingSchedule {
@@ -307,8 +439,17 @@ pub(super) async fn release(
         schedule_id: &due.schedule_id,
         generation: due.generation,
     };
-    // The window closes whether or not the community is enabled.
+    // The window closes whether or not the community is enabled; claim first so
+    // multiple pods do not sign duplicate `missed` statuses for the same row.
     if now > due.not_before + RELEASE_WINDOW {
+        if !state
+            .db
+            .claim_schedule(community, &schedule, now, now + STATUS_CLAIM_SECS)
+            .await
+            .map_err(db_err)?
+        {
+            return Ok(());
+        }
         return end_unsent(state, &tenant, &schedule, None, now).await;
     }
     if !is_enabled(state, community) {
@@ -444,20 +585,22 @@ pub(super) async fn release(
         }
         // A cancel or a replacement landed first.
         Ok(_) => Ok(()),
-        Err(IngestError::Internal(reason)) => Err(reason),
-        Err(IngestError::Ban { refusal, .. }) => match refusal {
-            BanRefusal::Unavailable => Err("restriction state unavailable".into()),
-            BanRefusal::Banned(_) => {
-                cancel(
-                    state,
-                    community,
-                    CancelTarget::Pubkey(&due.author),
-                    "banned",
-                    now,
-                )
-                .await
-            }
-        },
+        Err(ref err) if transient_ingest_error(err).is_some() => Err(transient_ingest_error(err)
+            .unwrap_or("transient error")
+            .to_string()),
+        Err(IngestError::Ban {
+            refusal: BanRefusal::Banned(_),
+            ..
+        }) => {
+            cancel(
+                state,
+                community,
+                CancelTarget::Pubkey(&due.author),
+                "banned",
+                now,
+            )
+            .await
+        }
         Err(_) => match refusal(state, &tenant, &message, channel).await? {
             Refusal::ChannelDeleted => {
                 cancel(
@@ -546,8 +689,10 @@ async fn refusal(
     let imeta = super::ingest::validate_event_imeta(tenant, state, message, &media_base).await;
     match (references, imeta) {
         (Ok(()), Ok(())) => Ok(Refusal::Failed("rejected")),
-        (Err(IngestError::Internal(reason)), _) | (_, Err(IngestError::Internal(reason))) => {
-            Err(reason)
+        (Err(ref err), _) | (_, Err(ref err)) if transient_ingest_error(err).is_some() => {
+            Err(transient_ingest_error(err)
+                .unwrap_or("transient error")
+                .to_string())
         }
         _ => Ok(Refusal::Failed("attachment")),
     }
@@ -559,15 +704,57 @@ mod tests {
 
     #[test]
     fn next_pass_pause_backs_off_with_cap_and_jitter() {
-        assert_eq!(next_pass_pause(0, 0.0), PASS_EVERY);
-        assert_eq!(next_pass_pause(0, 1.0), PASS_EVERY);
-        assert_eq!(next_pass_pause(1, 0.0), Duration::from_secs(2));
-        assert_eq!(next_pass_pause(1, 1.0), Duration::from_millis(1_600));
-        assert_eq!(next_pass_pause(2, 0.0), Duration::from_secs(4));
-        assert_eq!(next_pass_pause(3, 0.0), Duration::from_secs(8));
-        assert_eq!(next_pass_pause(4, 0.0), Duration::from_secs(16));
-        assert_eq!(next_pass_pause(5, 0.0), FAILED_PASS_MAX_PAUSE);
-        assert_eq!(next_pass_pause(u32::MAX, 0.0), FAILED_PASS_MAX_PAUSE);
-        assert_eq!(next_pass_pause(u32::MAX, 1.0), Duration::from_secs(24));
+        assert_eq!(next_pass_pause(0, true, 0.0), PASS_EVERY);
+        assert_eq!(next_pass_pause(0, true, 1.0), PASS_EVERY);
+        assert_eq!(next_pass_pause(0, false, 0.0), IDLE_POLL_EVERY);
+        assert_eq!(next_pass_pause(0, false, 1.0), Duration::from_secs(24));
+        assert_eq!(next_pass_pause(1, true, 0.0), Duration::from_secs(2));
+        assert_eq!(next_pass_pause(1, true, 1.0), Duration::from_millis(1_600));
+        assert_eq!(next_pass_pause(2, true, 0.0), Duration::from_secs(4));
+        assert_eq!(next_pass_pause(3, true, 0.0), Duration::from_secs(8));
+        assert_eq!(next_pass_pause(4, true, 0.0), Duration::from_secs(16));
+        assert_eq!(next_pass_pause(5, true, 0.0), FAILED_PASS_MAX_PAUSE);
+        assert_eq!(next_pass_pause(u32::MAX, false, 0.0), FAILED_PASS_MAX_PAUSE);
+        assert_eq!(
+            next_pass_pause(u32::MAX, false, 1.0),
+            Duration::from_secs(24)
+        );
+    }
+
+    #[test]
+    fn transient_ingest_error_catches_error_prefixed_rejections() {
+        assert_eq!(
+            transient_ingest_error(&IngestError::Rejected(
+                "error: database error: pool timed out".into()
+            )),
+            Some("error: database error: pool timed out")
+        );
+        assert_eq!(
+            transient_ingest_error(&IngestError::AuthFailed(
+                "error: database error: connection closed".into()
+            )),
+            Some("error: database error: connection closed")
+        );
+        assert_eq!(
+            transient_ingest_error(&IngestError::Internal("error: storage busy".into())),
+            Some("error: storage busy")
+        );
+        assert_eq!(
+            transient_ingest_error(&IngestError::ban(
+                BanRefusal::Unavailable,
+                IngestError::Internal("unavailable".into()),
+            )),
+            Some("restriction state unavailable")
+        );
+        assert_eq!(
+            transient_ingest_error(&IngestError::Rejected(
+                "restricted: not a channel member".into()
+            )),
+            None
+        );
+        assert_eq!(
+            transient_ingest_error(&IngestError::Rejected("invalid: bad imeta".into())),
+            None
+        );
     }
 }

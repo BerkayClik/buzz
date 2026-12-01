@@ -2704,6 +2704,10 @@ async fn ingest_scheduled_message(
     .await
 }
 
+/// Maximum allowed drift between an ordinary event's `created_at` and server
+/// time, in seconds (±15 minutes). NIP-SL requires `RELEASE_WINDOW <=` this.
+pub(crate) const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900;
+
 /// Maximum seconds in the future a kind:40100 canvas event may be timestamped.
 /// Tighter than the general ±900 s drift window to prevent a ceiling-timestamped
 /// head from producing a write at `head + 1` that the relay would accept (the
@@ -2821,26 +2825,33 @@ async fn ingest_event_in_mode(
         return Err(IngestError::Rejected("restricted: relay-only kind".into()));
     }
 
-    // Share the event with the verify task via Arc instead of deep-cloning it
-    // (tags + up to 256 KB of content). spawn_blocking only needs 'static, not
-    // ownership; once it completes its Arc is dropped, so try_unwrap returns
-    // the original event without ever having copied it.
-    let event = std::sync::Arc::new(event);
-    let event_for_verify = std::sync::Arc::clone(&event);
-    let verify_result = tokio::task::spawn_blocking(move || verify_event(&event_for_verify)).await;
-    match verify_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            return Err(IngestError::Rejected(format!("invalid: {e}")));
+    // Scheduled inner messages were already verified by `open_scheduled_message`;
+    // skip a second Schnorr verification on the check and release paths.
+    let event = if matches!(mode, IngestMode::Live) {
+        // Share the event with the verify task via Arc instead of deep-cloning it
+        // (tags + up to 256 KB of content). spawn_blocking only needs 'static, not
+        // ownership; once it completes its Arc is dropped, so try_unwrap returns
+        // the original event without ever having copied it.
+        let event = std::sync::Arc::new(event);
+        let event_for_verify = std::sync::Arc::clone(&event);
+        let verify_result =
+            tokio::task::spawn_blocking(move || verify_event(&event_for_verify)).await;
+        match verify_result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(IngestError::Rejected(format!("invalid: {e}")));
+            }
+            Err(e) => {
+                error!("spawn_blocking panicked: {e}");
+                return Err(IngestError::Internal(
+                    "error: internal verification error".into(),
+                ));
+            }
         }
-        Err(e) => {
-            error!("spawn_blocking panicked: {e}");
-            return Err(IngestError::Internal(
-                "error: internal verification error".into(),
-            ));
-        }
-    }
-    let event = std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
+        std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone())
+    } else {
+        event
+    };
 
     if kind_u32 == buzz_core::kind::KIND_ARTIFACT
         && event.pubkey == *auth.pubkey()
@@ -2869,7 +2880,6 @@ async fn ingest_event_in_mode(
         });
     }
 
-    const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900; // ±15 minutes
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
     // Scheduled messages are dated at release time; kind:30360 checks timestamp
@@ -2892,15 +2902,14 @@ async fn ingest_event_in_mode(
     }
 
     const MAX_EVENT_CONTENT_BYTES: usize = 256 * 1024; // 256 KB
-    let max_content_bytes = if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
-        super::scheduled_send::MAX_CONTENT_LEN
-    } else {
-        MAX_EVENT_CONTENT_BYTES
-    };
-    if event.content.len() > max_content_bytes {
+                                                       // `kind:30360` enforces its own `MAX_CONTENT_LEN` in NIP-SL check 4
+                                                       // (`scheduled_send::parse_instruction`), after checks 2 and 3.
+    if kind_u32 != buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+        && event.content.len() > MAX_EVENT_CONTENT_BYTES
+    {
         return Err(IngestError::Rejected(format!(
             "invalid: content exceeds maximum size of {} bytes (got {})",
-            max_content_bytes,
+            MAX_EVENT_CONTENT_BYTES,
             event.content.len()
         )));
     }

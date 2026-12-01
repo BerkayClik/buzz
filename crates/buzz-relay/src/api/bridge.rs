@@ -23,7 +23,9 @@ use buzz_core::TenantContext;
 
 use crate::access::{AccessSlot, AuthResult};
 use crate::handlers::ingest::{IngestAuth, IngestError};
-use crate::nip_fi_http::{admit_nip_fi_http_on_state, Nip98Proof};
+use crate::nip_fi_http::{
+    admit_nip_fi_http_for_deferred_on_state, admit_nip_fi_http_on_state, Nip98Proof,
+};
 use crate::state::AppState;
 
 use super::{
@@ -1340,7 +1342,7 @@ pub async fn submit_event(
         bridge_strict_proof(&headers, "POST", &url, Some(&body), true)
     })
     .await;
-    let admission = admit_nip_fi_http_on_state(&state, &headers, &slot, || {
+    let admission = admit_nip_fi_http_for_deferred_on_state(&state, &headers, &slot, || {
         proof
             .record(verify_bridge_auth_with_options(
                 &slot,
