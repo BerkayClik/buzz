@@ -9,6 +9,7 @@
 
 use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
 use buzz_core::CommunityId;
+use buzz_datastore_tracing::datastore_span;
 use chrono::DateTime;
 use nostr::Event;
 use sqlx::Row;
@@ -742,6 +743,7 @@ async fn expire_in_transaction(
 
 impl Db {
     /// The stored head of a schedule address, if the address holds a schedule.
+    #[datastore_span(name = "schedule_head", system = "postgresql")]
     pub async fn schedule_head(
         &self,
         community: CommunityId,
@@ -773,6 +775,7 @@ impl Db {
     /// head at the next generation. The cancel form replaces a pending head
     /// and ends the schedule as cancelled by its author. Either way the replaced instruction
     /// is deleted. `now` is the end time a cancel records.
+    #[datastore_span(name = "store_schedule_instruction", system = "postgresql")]
     pub async fn store_schedule_instruction(
         &self,
         community: CommunityId,
@@ -806,6 +809,7 @@ impl Db {
     /// Pending schedules whose release time is at or before `now` and that
     /// no process holds, oldest first, after the schedule `after` names when
     /// given.
+    #[datastore_span(name = "due_schedules", system = "postgresql")]
     pub async fn due_schedules(
         &self,
         now: i64,
@@ -863,6 +867,7 @@ impl Db {
     /// The claim keeps several processes from running one release at once
     /// and spaces the attempts at it. It decides nothing: whether a release
     /// applies is decided by the change that ends the schedule.
+    #[datastore_span(name = "claim_schedule", system = "postgresql")]
     pub async fn claim_schedule(
         &self,
         community: CommunityId,
@@ -898,6 +903,7 @@ impl Db {
     /// Cancel the pending schedules `target` selects in one transaction: see
     /// [`cancel_schedules_in_transaction`]. For a cause that a release finds
     /// already in force.
+    #[datastore_span(name = "cancel_schedules", system = "postgresql")]
     pub async fn cancel_schedules(
         &self,
         community: CommunityId,
@@ -921,6 +927,7 @@ impl Db {
     /// instruction stays readable until text retention passes or the author
     /// holds more than `max_pending` ended instructions. Returns `false` when
     /// the schedule is no longer pending at that generation.
+    #[datastore_span(name = "end_schedule", system = "postgresql")]
     pub async fn end_schedule(
         &self,
         community: CommunityId,
@@ -947,6 +954,7 @@ impl Db {
     }
 
     /// Schedules the relay cancelled whose status is not stored yet.
+    #[datastore_span(name = "schedules_awaiting_status", system = "postgresql")]
     pub async fn schedules_awaiting_status(
         &self,
         limit: i64,
@@ -981,6 +989,7 @@ impl Db {
 
     /// Store the status of a schedule the relay cancelled. Returns `false`
     /// when another process stored one first.
+    #[datastore_span(name = "store_cancellation_status", system = "postgresql")]
     pub async fn store_cancellation_status(
         &self,
         community: CommunityId,
@@ -1021,6 +1030,7 @@ impl Db {
     /// NIP-FI §Deferred actions requires reading every admission's time and
     /// `recorded_at` from one clock — that of the durable storage — so skew
     /// between relay processes cannot leave an admission unfenced.
+    #[datastore_span(name = "storage_clock_now", system = "postgresql")]
     pub async fn storage_clock_now(&self) -> Result<(i64, i32)> {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Authorization)
@@ -1036,6 +1046,7 @@ impl Db {
     /// cancelling anything if inserting the record would exceed
     /// `max_records_per_issuer`.
     #[allow(clippy::too_many_arguments)]
+    #[datastore_span(name = "record_nip_fi_disconnect_and_cancel", system = "postgresql")]
     pub async fn record_nip_fi_disconnect_and_cancel(
         &self,
         issuer: &str,
@@ -1203,6 +1214,7 @@ impl Db {
 
     /// Apply the retention periods in every community that has something past
     /// them: see `expire_in_transaction`. Returns how many schedules changed.
+    #[datastore_span(name = "expire_schedules", system = "postgresql")]
     pub async fn expire_schedules(&self, text_cutoff: i64, status_cutoff: i64) -> Result<u64> {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;

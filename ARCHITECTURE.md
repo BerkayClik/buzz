@@ -496,7 +496,13 @@ Relay-owned write APIs provide the supported mutation path for tenant data:
 - **Community fence:** supported serving writers admit each tenant transaction
   through the runtime API, which takes one shared community deletion lock and
   checks active, undeleted state. Deletion lifecycle transitions take the
-  matching exclusive lock. A serving transaction never spans communities.
+  matching exclusive lock. Ordinary serving transactions never span communities;
+  the one deliberate exception is `Db::record_nip_fi_disconnect_and_cancel`,
+  which `docs/nips/NIP-FI.md` § *Deferred actions* requires to record an
+  issuer disconnect and cancel matching pending scheduled sends across all
+  communities in one atomic transaction. It admits every affected community
+  through `AdmittedTx::try_admit` in ascending `community_id` order under the
+  exclusive issuer lock and skips fenced communities.
   The universal per-table write-fence triggers and their functions have been
   retired after writer coverage and fleet gates. New tenant-owned tables rely
   on this admission alone.

@@ -29,8 +29,11 @@ use crate::state::AppState;
 
 /// Time between passes over the due schedules.
 const PASS_EVERY: Duration = Duration::from_secs(1);
-/// Time before the next pass when one could not read the schedules.
-const FAILED_PASS_PAUSE: Duration = Duration::from_secs(30);
+/// Initial pause after a failed pass; doubles on consecutive failures up to
+/// [`FAILED_PASS_MAX_PAUSE`].
+const FAILED_PASS_MIN_PAUSE: Duration = Duration::from_secs(2);
+/// Maximum pause after consecutive failed passes.
+const FAILED_PASS_MAX_PAUSE: Duration = Duration::from_secs(30);
 /// Schedules read at a time.
 const PAGE: i64 = 100;
 /// Passes between retention sweeps.
@@ -117,20 +120,37 @@ pub(crate) async fn store(
     Ok(Some((stored, inserted, snapshots)))
 }
 
+/// Pause before the next pass: [`PASS_EVERY`] after a healthy pass, or capped
+/// exponential backoff jittered down by up to 20% after consecutive failures
+/// so pods recovering from a shared DB outage do not retry in lockstep.
+fn next_pass_pause(consecutive_failures: u32, jitter_unit: f64) -> Duration {
+    let base = match consecutive_failures {
+        0 => return PASS_EVERY,
+        n => FAILED_PASS_MIN_PAUSE
+            .saturating_mul(1u32 << (n - 1).min(16))
+            .min(FAILED_PASS_MAX_PAUSE),
+    };
+    base.mul_f64(1.0 - jitter_unit.clamp(0.0, 1.0) * 0.2)
+}
+
 /// Release due schedules until the process stops. Intended for `tokio::spawn`.
 pub async fn run(state: Arc<AppState>) {
+    // Spread pods across the poll interval on startup / rolling restart.
+    tokio::time::sleep(PASS_EVERY.mul_f64(rand::random::<f64>())).await;
     let clock = || chrono::Utc::now().timestamp();
     let mut pass: u32 = 0;
+    let mut consecutive_failures: u32 = 0;
     loop {
         let retention = pass.is_multiple_of(RETENTION_EVERY);
         pass = pass.wrapping_add(1);
-        let pause = match run_pass(&state, &clock, retention).await {
-            Ok(()) => PASS_EVERY,
+        match run_pass(&state, &clock, retention).await {
+            Ok(()) => consecutive_failures = 0,
             Err(e) => {
-                error!("scheduled send pass failed: {e}");
-                FAILED_PASS_PAUSE
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                error!(consecutive_failures, "scheduled send pass failed: {e}");
             }
-        };
+        }
+        let pause = next_pass_pause(consecutive_failures, rand::random::<f64>());
         tokio::time::sleep(pause).await;
     }
 }
@@ -530,5 +550,24 @@ async fn refusal(
             Err(reason)
         }
         _ => Ok(Refusal::Failed("attachment")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_pass_pause_backs_off_with_cap_and_jitter() {
+        assert_eq!(next_pass_pause(0, 0.0), PASS_EVERY);
+        assert_eq!(next_pass_pause(0, 1.0), PASS_EVERY);
+        assert_eq!(next_pass_pause(1, 0.0), Duration::from_secs(2));
+        assert_eq!(next_pass_pause(1, 1.0), Duration::from_millis(1_600));
+        assert_eq!(next_pass_pause(2, 0.0), Duration::from_secs(4));
+        assert_eq!(next_pass_pause(3, 0.0), Duration::from_secs(8));
+        assert_eq!(next_pass_pause(4, 0.0), Duration::from_secs(16));
+        assert_eq!(next_pass_pause(5, 0.0), FAILED_PASS_MAX_PAUSE);
+        assert_eq!(next_pass_pause(u32::MAX, 0.0), FAILED_PASS_MAX_PAUSE);
+        assert_eq!(next_pass_pause(u32::MAX, 1.0), Duration::from_secs(24));
     }
 }

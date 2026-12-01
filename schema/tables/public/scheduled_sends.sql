@@ -35,7 +35,6 @@ CREATE TABLE scheduled_sends (
 CREATE INDEX idx_scheduled_sends_work ON scheduled_sends (state, status_id, not_before);
 CREATE INDEX idx_scheduled_sends_ended ON scheduled_sends (ended_at);
 CREATE INDEX idx_scheduled_sends_channel ON scheduled_sends (community_id, channel_id);
-CREATE INDEX idx_scheduled_sends_author ON scheduled_sends (author, community_id);
-CREATE INDEX idx_scheduled_sends_owner ON scheduled_sends (owner, community_id);
+CREATE INDEX idx_scheduled_sends_owner ON scheduled_sends (community_id, owner);
 CREATE INDEX idx_scheduled_sends_issuer_author ON scheduled_sends (issuer, author);
 CREATE INDEX idx_scheduled_sends_issuer_owner ON scheduled_sends (issuer, owner);

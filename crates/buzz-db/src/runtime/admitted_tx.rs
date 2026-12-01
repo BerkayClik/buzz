@@ -98,9 +98,11 @@ impl AdmittedTx {
     }
 
     /// Take the shared community admission lock on `tx` and wrap it, returning
-    /// `Ok(Err((tx, err)))` if `community` is fenced or deleted so a
-    /// multi-community transaction (such as NIP-FI disconnect cancellation)
-    /// can skip a fenced community and continue atomically.
+    /// `Ok(Err((tx, err)))` if `community` is fenced or deleted so the
+    /// multi-community NIP-FI deferred-action disconnect transaction
+    /// (`ARCHITECTURE.md` § *Supported Writer Contract*, `docs/nips/NIP-FI.md`
+    /// § *Deferred actions*) can admit affected communities in ascending
+    /// `community_id` order, skip fenced ones, and commit atomically.
     pub(crate) async fn try_admit(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
