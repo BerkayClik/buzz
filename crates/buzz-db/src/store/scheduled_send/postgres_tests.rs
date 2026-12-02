@@ -1147,6 +1147,35 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         "fresh reconnect after past-until disconnect must not be blocked by drift margin"
     );
 
+    // Aged-session kick-then-reconnect regression: a session admitted 1 s
+    // after a past-`until` disconnect using a calibrated `StorageClockAnchor`
+    // freezes its storage-clock `T0` at admission (<= 70 ms early). Even if
+    // the session ages for hours/days before submitting a `kind:30360`, its
+    // frozen `T0` stays past `recorded_at` and is NOT falsely fenced.
+    let rec_clock = f.db.storage_clock_now().await.expect("clock after kick");
+    let anchor_mono = std::time::Instant::now();
+    let anchor = StorageClockAnchor {
+        storage_time: rec_clock,
+        mono_after: anchor_mono,
+    };
+    let frozen_reconnect = anchor
+        .project_admission_time(anchor_mono + std::time::Duration::from_secs(1))
+        .expect("fresh anchor projects reconnect");
+    let s_aged = schedule_id();
+    let aged_fi = Some(NipFiAdmissionContext {
+        issuer: &issuer,
+        iat_secs: now.0 + 1,
+        iat_nanos: 0,
+        admission: NipFiAdmissionTime::Exact(frozen_reconnect.0, frozen_reconnect.1),
+        admission_owner: None,
+    });
+    let (_, aged_outcome) = store_gen1(&f.db, fenced, &author, &s_aged, ACTIVE, aged_fi, T).await;
+    assert_eq!(
+        aged_outcome,
+        InstructionOutcome::Stored,
+        "calibrated post-kick session must not drift back across recorded_at as it ages"
+    );
+
     // Generation-scoped disconnect cancel: if the author replaces `s_fenced`
     // with generation 2 on a fresh post-disconnect session before the release
     // worker executes its follow-up cancel for generation 1, `CancelTarget::Schedule`

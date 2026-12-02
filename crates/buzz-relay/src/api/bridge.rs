@@ -125,7 +125,11 @@ impl ProvenCaller {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
         let deferred_nip_fi = admission.assertion().map(|a| {
-            crate::handlers::ingest::DeferredNipFi::from_assertion(a, admission.admitted_at_mono())
+            crate::handlers::ingest::DeferredNipFi::from_assertion(
+                a,
+                admission.admitted_at_mono(),
+                admission.admitted_at_storage(),
+            )
         });
         let (event_id_bytes, signed_at) = admission.into_extra();
         Self {

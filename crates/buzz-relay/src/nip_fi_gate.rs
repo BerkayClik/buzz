@@ -92,10 +92,13 @@ pub(crate) struct SessionAdmissionGate {
     /// `None` means off-mode: no deadline, gate never self-expires.
     pub deadline: Option<DateTime<Utc>>,
     /// Local monotonic instant captured no later than the NIP-FI deny-set
-    /// check for this connection (NIP-FI §Deferred actions). Back-projected
-    /// onto Postgres `clock_timestamp()` inside `store_schedule_instruction`
-    /// only when a `kind:30360` arrives — zero DB queries on WS upgrade.
+    /// check for this connection (NIP-FI §Deferred actions). Used as the
+    /// fail-closed fallback when the process storage-clock anchor is cold/stale.
     pub(crate) admitted_at_mono: Option<std::time::Instant>,
+    /// Frozen storage-clock admission timestamp projected at WS upgrade from
+    /// this process's calibrated [`buzz_db::scheduled_send::StorageClockAnchor`],
+    /// keeping the early-bias margin constant (`<= 70 ms`) as the session ages.
+    pub(crate) admitted_at_storage: Option<(i64, i32)>,
     /// NIP-OA `auth` tag JSON that proved the agent's owner at NIP-42 AUTH, if any.
     nip_oa_auth_tag: std::sync::Mutex<Option<String>>,
     phase: Arc<RwLock<SessionPhase>>,
@@ -105,18 +108,21 @@ pub(crate) struct SessionAdmissionGate {
 impl SessionAdmissionGate {
     /// Create a gate with the given deadline.
     pub(crate) fn new(deadline: DateTime<Utc>, cancel: CancellationToken) -> Arc<Self> {
-        Self::new_with_admitted_mono(deadline, None, cancel)
+        Self::new_with_admitted_times(deadline, None, None, cancel)
     }
 
-    /// Create a gate with the given deadline and monotonic admission instant.
-    pub(crate) fn new_with_admitted_mono(
+    /// Create a gate with the given deadline, monotonic admission instant, and
+    /// optional frozen calibrated storage-clock timestamp.
+    pub(crate) fn new_with_admitted_times(
         deadline: DateTime<Utc>,
         admitted_at_mono: Option<std::time::Instant>,
+        admitted_at_storage: Option<(i64, i32)>,
         cancel: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
             deadline: Some(deadline),
             admitted_at_mono,
+            admitted_at_storage,
             nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,
@@ -129,6 +135,7 @@ impl SessionAdmissionGate {
         Arc::new(Self {
             deadline: None,
             admitted_at_mono: None,
+            admitted_at_storage: None,
             nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,

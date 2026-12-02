@@ -479,7 +479,7 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
     let assertion = buzz_auth::VerifiedAssertion::new_for_test(b.author.public_key());
     let deferred = crate::handlers::ingest::DeferredActionAdmission {
         nip_fi: Some(crate::handlers::ingest::DeferredNipFi::from_assertion(
-            &assertion, None,
+            &assertion, None, None,
         )),
         nip_oa_auth_tag: None,
         admitted_owner: None,

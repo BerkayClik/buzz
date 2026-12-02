@@ -1567,6 +1567,12 @@ pub struct AppState {
     /// Trailing-edge coalescer for cross-pod Redis wake nudges (at most 1
     /// publish/second under bursts, never dropping a subsequent wake).
     scheduled_wake_coalescer: Arc<std::sync::Mutex<ScheduledWakeCoalescer>>,
+    /// Per-process monotonic-to-Postgres `clock_timestamp()` calibration anchor
+    /// refreshed every 60 s when NIP-FI deferred actions are enabled, freezing
+    /// session admission times at WS upgrade / HTTP admission with <= 70 ms
+    /// constant early bias instead of growing with session age.
+    storage_clock_anchor:
+        Arc<std::sync::RwLock<Option<buzz_db::scheduled_send::StorageClockAnchor>>>,
     /// Test/telemetry counter for archive disconnect publication attempts.
     pub community_disconnect_publish_attempts: Arc<AtomicU64>,
     /// Semaphore limiting total concurrent connections.
@@ -1950,6 +1956,7 @@ impl AppState {
             scheduled_wake_coalescer: Arc::new(std::sync::Mutex::new(
                 ScheduledWakeCoalescer::default(),
             )),
+            storage_clock_anchor: Arc::new(std::sync::RwLock::new(None)),
             community_disconnect_publish_attempts: Arc::new(AtomicU64::new(0)),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             handler_semaphore: Arc::new(Semaphore::new(max_concurrent_handlers)),
@@ -2628,6 +2635,43 @@ impl AppState {
             )
             .await?;
         Ok(closed)
+    }
+
+    /// Sample Postgres `clock_timestamp()` and update this process's
+    /// monotonic-to-storage clock calibration anchor. Best-effort: failures
+    /// leave any existing anchor intact and admission falls back to
+    /// in-transaction monotonic back-projection once an anchor expires.
+    pub async fn refresh_storage_clock_anchor(&self) {
+        match self.db.storage_clock_now().await {
+            Ok(storage_time) => {
+                let anchor = buzz_db::scheduled_send::StorageClockAnchor {
+                    storage_time,
+                    mono_after: std::time::Instant::now(),
+                };
+                let mut guard = self
+                    .storage_clock_anchor
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = Some(anchor);
+            }
+            Err(e) => {
+                tracing::warn!("NIP-FI storage clock calibration failed: {e}");
+            }
+        }
+    }
+
+    /// Project a local monotonic admission instant onto Postgres's storage
+    /// clock using this process's calibrated anchor, if fresh (`<= 120 s`).
+    /// Never touches the database (~20 ns RwLock read).
+    pub fn project_storage_admission_time(
+        &self,
+        admitted_at_mono: std::time::Instant,
+    ) -> Option<(i64, i32)> {
+        let anchor = *self
+            .storage_clock_anchor
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        anchor.and_then(|a| a.project_admission_time(admitted_at_mono))
     }
 
     /// Nudge the scheduled-send release leader (locally and across pods) that

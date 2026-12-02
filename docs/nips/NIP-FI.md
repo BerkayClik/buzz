@@ -551,14 +551,15 @@ record **fences** an admission when all of these hold:
   The relay MUST determine every admission's time and `recorded_at` on one
   clock, that of the durable storage, so that wall-clock skew between processes
   cannot leave an admission unfenced.  It MAY read the storage clock directly
-  no later than it checks the deny set, or record a local monotonic instant no
-  later than the deny-set check and reconstruct the admission's storage-clock
-  time inside the deferred-action write transaction as
-  `storage_now - elapsed - drift_margin(elapsed)` — sampling `elapsed` at the
-  `storage_now` read (after pool and lock waits) with a conservative
-  proportional drift margin biased early (and a matching retention cushion
-  added to `max(recorded_at, until) + L`).  The connection's lifetime is
-  counted from the admission instant.  A pending action was stored before
+  no later than it checks the deny set, project the admission instant against a
+  periodically calibrated monotonic-to-storage clock anchor with a conservative
+  early drift margin (freezing the admission time so it does not drift earlier
+  as a session ages), or fall back to recording a local monotonic instant no
+  later than the deny-set check and reconstructing `storage_now - elapsed -
+  drift_margin(elapsed)` inside the deferred-action write transaction with
+  `elapsed` sampled at `storage_now` (after pool and lock waits) and a matching
+  retention cushion added to `max(recorded_at, until) + L`.  The connection's
+  lifetime is counted from the admission instant.  A pending action was stored before
   `recorded_at`, so this holds for it without a separate admission-time check
   unless it was skipped while its community was write-fenced (in which case the
   relay MUST retain the disconnect record past the skipped action's release

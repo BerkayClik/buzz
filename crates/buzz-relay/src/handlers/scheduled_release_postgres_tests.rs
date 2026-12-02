@@ -793,8 +793,12 @@ async fn transient_error_during_release_defers_instead_of_failing() {
         .await
         .expect_err("closed DB must defer release");
     assert!(
-        err.contains("database error"),
-        "expected transient database error, got: {err}"
+        matches!(
+            err,
+            super::scheduled_release::ReleaseDeferral::Other(ref msg)
+                if msg.contains("database error")
+        ),
+        "expected transient database error, got: {err:?}"
     );
     let head =
         b.f.state

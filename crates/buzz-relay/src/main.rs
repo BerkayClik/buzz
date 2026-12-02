@@ -1371,7 +1371,24 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // NIP-11 self key and NIP-FI deferred actions when NIP-FI evaluates). The
     // Redis wake subscriber is spawned inside `scheduled_release::run` only
     // while holding `SessionLeader`, so standby pods open zero extra Redis
-    // connections.
+    // connections. When NIP-FI deferred actions are enabled, also keep a
+    // per-process storage-clock calibration anchor refreshed every 60 s so
+    // session admission times stay frozen (<= 70 ms bias) as sessions age.
+    if state.config.nip_fi.mode.evaluates() && state.config.nip_fi.deferred_actions_enabled {
+        state.refresh_storage_clock_anchor().await;
+        let cal_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let cancel = cal_state.scheduled_release_cancel.clone();
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        cal_state.refresh_storage_clock_anchor().await;
+                    }
+                }
+            }
+        });
+    }
     let scheduled_release_worker =
         if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
             Some(tokio::spawn(buzz_relay::handlers::scheduled_release::run(

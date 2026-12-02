@@ -968,7 +968,11 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
     let deferred = (u32::from(event.kind.as_u16()) == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
         .then(|| super::ingest::DeferredActionAdmission {
             nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {
-                super::ingest::DeferredNipFi::from_assertion(a, conn.nip_fi_gate.admitted_at_mono)
+                super::ingest::DeferredNipFi::from_assertion(
+                    a,
+                    conn.nip_fi_gate.admitted_at_mono,
+                    conn.nip_fi_gate.admitted_at_storage,
+                )
             }),
             nip_oa_auth_tag: conn.nip_fi_gate.nip_oa_auth_tag(),
             admitted_owner: conn

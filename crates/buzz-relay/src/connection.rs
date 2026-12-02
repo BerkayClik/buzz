@@ -379,9 +379,11 @@ fn build_nip_fi_gate(
         .nip_fi
         .deferred_actions_enabled
         .then_some(admitted_at_mono);
-    crate::nip_fi_gate::SessionAdmissionGate::new_with_admitted_mono(
+    let adm_storage = adm_mono.and_then(|mono| state.project_storage_admission_time(mono));
+    crate::nip_fi_gate::SessionAdmissionGate::new_with_admitted_times(
         deadline,
         adm_mono,
+        adm_storage,
         cancel.clone(),
     )
 }

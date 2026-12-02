@@ -787,13 +787,29 @@ fn transient_ingest_error(error: &IngestError) -> Option<&str> {
     }
 }
 
+/// Why one release attempt was deferred for a later pass (typed so expected
+/// rate-limit backpressure is separated from outages without string matching).
+#[derive(Debug)]
+pub(super) enum ReleaseDeferral {
+    /// Author hit their per-minute message rate limit (`reset_in_secs`).
+    RateLimited(u64),
+    /// Transient storage, Redis, or runtime error.
+    Other(String),
+}
+
+impl From<String> for ReleaseDeferral {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
 /// Attempt to release `due` and classify the outcome so rate-limit / claimed
 /// deferrals do not pollute leader backoff while unclaimed DB errors retry
 /// promptly via `failed_pass_pause`.
 async fn release_one(state: &Arc<AppState>, due: &DueSchedule, now: i64) -> ReleaseOutcome {
     match release(state, due, now).await {
         Ok(()) => ReleaseOutcome::Done,
-        Err(reason) => {
+        Err(deferral) => {
             count("deferred");
             // Only write `claimed_until` on actual deferral (rate limit or
             // transient failure) rather than adding an extra write tx to every
@@ -805,24 +821,33 @@ async fn release_one(state: &Arc<AppState>, due: &DueSchedule, now: i64) -> Rele
             };
             let retry_in = (now - due.not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end());
             let held_until = (now + retry_in).min(due.not_before + RELEASE_WINDOW + 1);
-            let is_rate_limit = reason.starts_with("message rate limit exceeded:");
             match state
                 .db
                 .claim_schedule(due.community_id, &schedule, now, held_until)
                 .await
             {
                 Ok(_) => {
-                    if is_rate_limit {
-                        debug!(community = %due.community_id, "scheduled send rate-limited; deferred until {held_until}");
-                    } else {
-                        warn!(community = %due.community_id, "scheduled send deferred until {held_until}: {reason}");
+                    match deferral {
+                        ReleaseDeferral::RateLimited(reset_in_secs) => {
+                            debug!(
+                                community = %due.community_id,
+                                reset_in_secs,
+                                "scheduled send rate-limited; deferred until {held_until}"
+                            );
+                        }
+                        ReleaseDeferral::Other(reason) => {
+                            warn!(
+                                community = %due.community_id,
+                                "scheduled send deferred until {held_until}: {reason}"
+                            );
+                        }
                     }
                     ReleaseOutcome::DeferredClaimed
                 }
                 Err(claim_err) => {
                     warn!(
                         community = %due.community_id,
-                        "scheduled send deferred ({reason}); backoff claim failed: {}",
+                        "scheduled send deferred ({deferral:?}); backoff claim failed: {}",
                         db_err(claim_err)
                     );
                     ReleaseOutcome::UnclaimedError
@@ -838,7 +863,7 @@ pub(super) async fn release(
     state: &Arc<AppState>,
     due: &DueSchedule,
     now: i64,
-) -> Result<(), String> {
+) -> Result<(), ReleaseDeferral> {
     if state.config.relay_private_key.is_none() {
         return Ok(());
     }
@@ -853,7 +878,7 @@ pub(super) async fn release(
     // is a conditional CAS (`state = 'pending' AND generation = $4`), so no
     // pre-claim write is needed on the happy path (`release_one` claims on error).
     if now > due.not_before + RELEASE_WINDOW {
-        return end_unsent(state, &tenant, &schedule, None, now).await;
+        return Ok(end_unsent(state, &tenant, &schedule, None, now).await?);
     }
     if !is_enabled(state, community) {
         return Ok(());
@@ -870,13 +895,15 @@ pub(super) async fn release(
         )
         .await
         .map_err(db_err)?
-        .ok_or("the instruction is not stored")?;
+        .ok_or_else(|| ReleaseDeferral::Other("the instruction is not stored".into()))?;
     let Ok(Instruction {
         form: Form::Active { not_before },
         ..
     }) = parse_instruction(&instruction.event, MAX_CONTENT_LEN)
     else {
-        return Err("the stored instruction is not an active one".into());
+        return Err(ReleaseDeferral::Other(
+            "the stored instruction is not an active one".into(),
+        ));
     };
 
     // NIP-SL §Acceptance checks: use the owner stored with the send for
@@ -894,14 +921,18 @@ pub(super) async fn release(
         {
             Ok(opened) => opened,
             Err(OpenScheduledMessageError::OwnerAuth(_)) => {
-                return end_unsent(state, &tenant, &schedule, Some("rejected"), now).await;
+                return Ok(end_unsent(state, &tenant, &schedule, Some("rejected"), now).await?);
             }
             Err(OpenScheduledMessageError::Invalid(reason)) => {
-                return Err(format!("the instruction does not open: {reason}"));
+                return Err(ReleaseDeferral::Other(format!(
+                    "the instruction does not open: {reason}"
+                )));
             }
-            Err(OpenScheduledMessageError::Internal(internal_err)) => return Err(internal_err),
+            Err(OpenScheduledMessageError::Internal(internal_err)) => {
+                return Err(ReleaseDeferral::Other(internal_err));
+            }
         };
-    let now_dt = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
+    let now_dt = chrono::Utc::now();
     for key in [
         Some(due.author.as_slice()),
         due_owner.as_ref().map(<[u8; 32]>::as_slice),
@@ -914,10 +945,10 @@ pub(super) async fn release(
             .await
             .map_err(db_err)?;
         if restriction.banned {
-            return cancel(state, community, CancelTarget::Pubkey(key), "banned", now).await;
+            return Ok(cancel(state, community, CancelTarget::Pubkey(key), "banned", now).await?);
         }
         if restriction.muted_until.is_some_and(|until| until > now_dt) {
-            return end_unsent(state, &tenant, &schedule, Some("restricted"), now).await;
+            return Ok(end_unsent(state, &tenant, &schedule, Some("restricted"), now).await?);
         }
     }
 
@@ -931,7 +962,7 @@ pub(super) async fn release(
             .await
             .map_err(db_err)?;
         if !allowed {
-            return end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await;
+            return Ok(end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?);
         }
     }
     if state.config.require_relay_membership {
@@ -945,7 +976,7 @@ pub(super) async fn release(
         )
         .await?;
         if decision == crate::api::relay_members::MembershipDecision::Denied {
-            return end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await;
+            return Ok(end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?);
         }
     }
 
@@ -969,9 +1000,11 @@ pub(super) async fn release(
     .await
     .map_err(|e| match e {
         crate::admission::AdmissionError::Exceeded { reset_in_secs } => {
-            format!("message rate limit exceeded: retry in {reset_in_secs}s")
+            ReleaseDeferral::RateLimited(reset_in_secs)
         }
-        crate::admission::AdmissionError::Unavailable => "rate limiter unavailable".to_string(),
+        crate::admission::AdmissionError::Unavailable => {
+            ReleaseDeferral::Other("rate limiter unavailable".to_string())
+        }
     })?;
 
     let due_nip_fi = match (
@@ -1012,56 +1045,47 @@ pub(super) async fn release(
             count("sent");
             Ok(())
         }
-        Ok(result) if result.message == "disconnected" => {
-            cancel(
-                state,
-                community,
-                CancelTarget::Schedule {
-                    author: &due.author,
-                    schedule_id: &due.schedule_id,
-                    generation: due.generation,
-                },
-                "disconnected",
-                now,
-            )
-            .await
-        }
+        Ok(result) if result.message == "disconnected" => Ok(cancel(
+            state,
+            community,
+            CancelTarget::Schedule {
+                author: &due.author,
+                schedule_id: &due.schedule_id,
+                generation: due.generation,
+            },
+            "disconnected",
+            now,
+        )
+        .await?),
         // A cancel or a replacement landed first.
         Ok(_) => Ok(()),
-        Err(ref err) if transient_ingest_error(err).is_some() => Err(transient_ingest_error(err)
-            .unwrap_or("transient error")
-            .to_string()),
+        Err(ref err) if transient_ingest_error(err).is_some() => Err(ReleaseDeferral::Other(
+            transient_ingest_error(err)
+                .unwrap_or("transient error")
+                .to_string(),
+        )),
         Err(IngestError::Ban {
             refusal: BanRefusal::Banned(_),
             ..
-        }) => {
-            cancel(
+        }) => Ok(cancel(
+            state,
+            community,
+            CancelTarget::Pubkey(&due.author),
+            "banned",
+            now,
+        )
+        .await?),
+        Err(_) => match refusal(state, &tenant, &message, channel, due_owner).await? {
+            Refusal::ChannelDeleted => Ok(cancel(
                 state,
                 community,
-                CancelTarget::Pubkey(&due.author),
-                "banned",
+                CancelTarget::Channel(channel),
+                "channel_deleted",
                 now,
             )
-            .await
-        }
-        Err(IngestError::AuthFailed(ref msg))
-            if msg.starts_with("restricted: you are timed out") =>
-        {
-            end_unsent(state, &tenant, &schedule, Some("restricted"), now).await
-        }
-        Err(_) => match refusal(state, &tenant, &message, channel).await? {
-            Refusal::ChannelDeleted => {
-                cancel(
-                    state,
-                    community,
-                    CancelTarget::Channel(channel),
-                    "channel_deleted",
-                    now,
-                )
-                .await
-            }
+            .await?),
             Refusal::Failed(reason) => {
-                end_unsent(state, &tenant, &schedule, Some(reason), now).await
+                Ok(end_unsent(state, &tenant, &schedule, Some(reason), now).await?)
             }
         },
     }
@@ -1100,9 +1124,26 @@ async fn refusal(
     tenant: &TenantContext,
     message: &Event,
     channel: Uuid,
+    due_owner: Option<[u8; 32]>,
 ) -> Result<Refusal, String> {
     let community = tenant.community();
     let author = message.pubkey.to_bytes();
+    let now_dt = chrono::Utc::now();
+    for key in [
+        Some(author.as_slice()),
+        due_owner.as_ref().map(<[u8; 32]>::as_slice),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let restriction = state
+            .restriction_state_cached(community, key)
+            .await
+            .map_err(db_err)?;
+        if restriction.muted_until.is_some_and(|until| until > now_dt) {
+            return Ok(Refusal::Failed("restricted"));
+        }
+    }
     let row = match state
         .db
         .get_channel_for_event_write(community, channel)

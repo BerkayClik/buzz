@@ -22,7 +22,9 @@ pub(crate) const MAX_NOT_BEFORE_DELTA: i64 = 120 * 24 * 60 * 60;
 /// Pending schedules one author may have in a community, and ended instructions kept.
 pub(crate) const MAX_PENDING: i32 = 100;
 /// How long after its time a message may still be released, in seconds (15 minutes).
-pub(crate) const RELEASE_WINDOW: i64 = 15 * 60;
+/// Owned by `buzz-db` so disconnect-record retention for skipped write-fenced
+/// communities and relay release/NIP-11 enforcement share one constant.
+pub(crate) const RELEASE_WINDOW: i64 = buzz_db::scheduled_send::RELEASE_WINDOW_SECS;
 /// How long the instruction of a failed or missed schedule stays readable (7 days).
 pub(crate) const TEXT_RETENTION: i64 = 7 * 24 * 60 * 60;
 /// How long a status stays readable (30 days).
@@ -614,9 +616,13 @@ pub(crate) async fn accept(
     };
     let nip_fi = match deferred.and_then(|d| d.nip_fi.as_ref()) {
         Some(fi) => {
-            let Some(admitted_at_mono) = fi.admitted_at_mono else {
+            let admission = if let Some((secs, nanos)) = fi.admitted_at_storage {
+                buzz_db::scheduled_send::NipFiAdmissionTime::Exact(secs, nanos)
+            } else if let Some(admitted_at_mono) = fi.admitted_at_mono {
+                buzz_db::scheduled_send::NipFiAdmissionTime::Monotonic(admitted_at_mono)
+            } else {
                 // Fail closed: never accept a NIP-FI deferred action without a
-                // recorded monotonic admission instant for storage-clock back-projection.
+                // recorded admission instant.
                 return Err(IngestError::Internal(
                     "error: missing NIP-FI admission instant".into(),
                 ));
@@ -625,7 +631,7 @@ pub(crate) async fn accept(
                 issuer: fi.issuer.as_str(),
                 iat_secs: fi.iat_secs,
                 iat_nanos: fi.iat_nanos,
-                admission: buzz_db::scheduled_send::NipFiAdmissionTime::Monotonic(admitted_at_mono),
+                admission,
                 admission_owner: fi.owner.or(stored_owner),
             })
         }

@@ -107,9 +107,13 @@ const BASE_DRIFT_MARGIN_NANOS: u128 = 10_000_000;
 /// of `ceil(max_connection_lifetime / 2000)` so kept records always outlive any
 /// back-projected admission time.
 const DRIFT_RETENTION_CUSHION_SECS: i64 = 5;
-/// Upper bound of the NIP-SL release window (15 minutes) added to `not_before`
-/// when extending disconnect record retention past skipped write-fenced sends.
-const SKIPPED_RELEASE_WINDOW_SECS: i64 = 15 * 60;
+/// Single source of truth for the NIP-SL release window (15 minutes, in seconds).
+/// Shared between `buzz-relay` (enforcement + NIP-11 descriptor) and `buzz-db`
+/// (disconnect record retention past skipped write-fenced schedules).
+pub const RELEASE_WINDOW_SECS: i64 = 15 * 60;
+/// Maximum age of a per-process monotonic-to-storage clock calibration anchor
+/// before admission falls back to in-transaction back-projection.
+pub const STORAGE_CLOCK_ANCHOR_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 /// Maximum rows deleted per `DELETE ... USING UNNEST` statement so Postgres
 /// keeps runtime partition pruning on `events` instead of switching to a
 /// cross-partition hash join.
@@ -118,6 +122,62 @@ const DELETE_EVENTS_BATCH_CHUNK: usize = 50;
 const EXPIRE_BATCH_LIMIT: i64 = 500;
 /// Maximum retention batches drained per community on a single sweep pass.
 const MAX_EXPIRE_BATCHES_PER_PASS: usize = 20;
+
+/// One per-process calibration sample pairing a Postgres `clock_timestamp()`
+/// reading with the local monotonic `Instant` captured right after the read
+/// returned.
+///
+/// Projecting an admission instant `admitted_at_mono` against a fresh anchor
+/// freezes the session's storage-clock admission timestamp at admission with a
+/// small constant early bias (`ceil(|delta| * 500 ppm) + 10ms`, `<= 70 ms`
+/// within [`STORAGE_CLOCK_ANCHOR_MAX_AGE`]) so long-lived sessions never drift
+/// backward across an earlier disconnect record as they age.
+#[derive(Clone, Copy, Debug)]
+pub struct StorageClockAnchor {
+    /// Postgres `clock_timestamp()` sampled at calibration (`(secs, nanos)`).
+    pub storage_time: (i64, i32),
+    /// Local monotonic instant captured immediately after the DB read returned.
+    pub mono_after: std::time::Instant,
+}
+
+impl StorageClockAnchor {
+    /// Project a local monotonic admission instant onto Postgres's storage
+    /// clock, biased conservatively early by `ceil(|delta| * 500 ppm) + 10ms`.
+    /// Returns `None` when `admitted_at_mono` is farther than
+    /// [`STORAGE_CLOCK_ANCHOR_MAX_AGE`] from this anchor.
+    pub fn project_admission_time(
+        self,
+        admitted_at_mono: std::time::Instant,
+    ) -> Option<(i64, i32)> {
+        let (forward, delta) = if admitted_at_mono >= self.mono_after {
+            (true, admitted_at_mono.duration_since(self.mono_after))
+        } else {
+            (false, self.mono_after.duration_since(admitted_at_mono))
+        };
+        if delta > STORAGE_CLOCK_ANCHOR_MAX_AGE {
+            return None;
+        }
+        let delta_ns = delta.as_nanos();
+        let margin_ns = delta_ns
+            .div_ceil(2_000)
+            .saturating_add(BASE_DRIFT_MARGIN_NANOS);
+        let base_ns = i128::from(self.storage_time.0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(self.storage_time.1));
+        let projected_ns = if forward {
+            base_ns
+                .saturating_add(delta_ns.min(i128::MAX as u128) as i128)
+                .saturating_sub(margin_ns.min(i128::MAX as u128) as i128)
+        } else {
+            base_ns
+                .saturating_sub(delta_ns.min(i128::MAX as u128) as i128)
+                .saturating_sub(margin_ns.min(i128::MAX as u128) as i128)
+        };
+        let secs = projected_ns.div_euclid(1_000_000_000) as i64;
+        let nanos = projected_ns.rem_euclid(1_000_000_000) as i32;
+        Some((secs, nanos))
+    }
+}
 
 /// Reconstruct a session or request's storage-clock admission instant from
 /// Postgres `storage_now` and the local monotonic `elapsed` duration since
@@ -1397,6 +1457,7 @@ impl Db {
                  FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
                  WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                    AND s.state = 'cancelled' AND s.status_id IS NULL \
+                   AND s.claimed_until IS NOT NULL \
                    AND s.claimed_until > $1 \
                  ORDER BY s.claimed_until ASC LIMIT 1) \
                 UNION ALL \
@@ -1635,7 +1696,7 @@ impl Db {
             .saturating_add(drift_cushion);
         if let Some(max_nb) = max_skipped_not_before {
             let skipped_retain = max_nb
-                .saturating_add(SKIPPED_RELEASE_WINDOW_SECS)
+                .saturating_add(RELEASE_WINDOW_SECS)
                 .saturating_add(DRIFT_RETENTION_CUSHION_SECS);
             retain_until_secs = retain_until_secs.max(skipped_retain);
         }
@@ -1817,6 +1878,7 @@ impl Db {
             "SELECT community_id FROM ( \
                  SELECT DISTINCT community_id FROM scheduled_sends \
                  WHERE ended_at IS NOT NULL AND ended_at <= $1 \
+                   AND (status_created_at IS NULL OR status_created_at <= $1) \
                    AND NOT (state = 'cancelled' AND status_id IS NULL) \
                  UNION \
                  SELECT DISTINCT community_id FROM scheduled_sends \
@@ -1885,6 +1947,32 @@ mod tests {
         assert_eq!(
             reconstruct_admission_time(now, Duration::from_secs(86_400)),
             (1_899_913_557, 290_000_000)
+        );
+    }
+
+    #[test]
+    fn storage_clock_anchor_freezes_admission_with_bounded_margin() {
+        let mono_after = std::time::Instant::now();
+        let anchor = StorageClockAnchor {
+            storage_time: (1_900_000_000, 0),
+            mono_after,
+        };
+        // Admission 60 s after calibration -> +60 s - 30 ms (500 ppm) - 10 ms = +59.960 s.
+        assert_eq!(
+            anchor.project_admission_time(mono_after + Duration::from_secs(60)),
+            Some((1_900_000_059, 960_000_000))
+        );
+        // Admission 120 s after calibration (max age) -> +120 s - 60 ms - 10 ms = +119.930 s.
+        assert_eq!(
+            anchor.project_admission_time(mono_after + STORAGE_CLOCK_ANCHOR_MAX_AGE),
+            Some((1_900_000_119, 930_000_000))
+        );
+        // Beyond max age -> None (caller falls back to Monotonic back-projection).
+        assert_eq!(
+            anchor.project_admission_time(
+                mono_after + STORAGE_CLOCK_ANCHOR_MAX_AGE + Duration::from_millis(1)
+            ),
+            None
         );
     }
 }

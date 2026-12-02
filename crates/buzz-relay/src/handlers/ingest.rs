@@ -2514,9 +2514,12 @@ pub(crate) struct DeferredNipFi {
     pub iat_secs: i64,
     pub iat_nanos: i32,
     /// Local monotonic instant captured no later than the NIP-FI deny-set check
-    /// (back-projected onto Postgres `clock_timestamp()` inside
-    /// `store_schedule_instruction`). `None` fails closed on acceptance.
+    /// (fallback when `admitted_at_storage` is unavailable).
     pub admitted_at_mono: Option<std::time::Instant>,
+    /// Frozen storage-clock admission timestamp projected at admission from the
+    /// process's calibrated anchor, keeping the early-bias margin constant
+    /// (`<= 70 ms`) across the entire session lifetime.
+    pub admitted_at_storage: Option<(i64, i32)>,
     pub owner: Option<[u8; 32]>,
 }
 
@@ -2524,6 +2527,7 @@ impl DeferredNipFi {
     pub(crate) fn from_assertion(
         assertion: &buzz_auth::VerifiedAssertion,
         admitted_at_mono: Option<std::time::Instant>,
+        admitted_at_storage: Option<(i64, i32)>,
     ) -> Self {
         let iat = assertion.issued_at();
         Self {
@@ -2531,6 +2535,7 @@ impl DeferredNipFi {
             iat_secs: iat.timestamp(),
             iat_nanos: iat.timestamp_subsec_nanos() as i32,
             admitted_at_mono,
+            admitted_at_storage,
             owner: assertion.owner().map(|pk| pk.to_bytes()),
         }
     }

@@ -337,10 +337,11 @@ pub(crate) struct NipFiAdmission<X = ()> {
     /// The verified federation assertion (Some in Enforce mode, None in Off).
     assertion: Option<VerifiedAssertion>,
     /// Local monotonic instant captured no later than the deny-set check for
-    /// this HTTP admission (NIP-FI §Deferred actions). Back-projected onto
-    /// Postgres `clock_timestamp()` inside `store_schedule_instruction` only
-    /// when a `kind:30360` is submitted — zero DB queries on ordinary HTTP events.
+    /// this HTTP admission (NIP-FI §Deferred actions).
     admitted_at_mono: Option<std::time::Instant>,
+    /// Frozen storage-clock admission timestamp projected from the process's
+    /// calibrated anchor, if fresh.
+    admitted_at_storage: Option<(i64, i32)>,
     /// Caller-supplied side-data from the NIP-98 extraction closure.
     extra: X,
     /// False for a dev-mode `X-Pubkey` identity, which nothing signed.
@@ -379,6 +380,11 @@ impl<X> NipFiAdmission<X> {
     /// this HTTP admission (NIP-FI §Deferred actions).
     pub(crate) fn admitted_at_mono(&self) -> Option<std::time::Instant> {
         self.admitted_at_mono
+    }
+
+    /// Frozen calibrated storage-clock timestamp for this HTTP admission, if any.
+    pub(crate) fn admitted_at_storage(&self) -> Option<(i64, i32)> {
+        self.admitted_at_storage
     }
 
     /// The owner named by a verified agent assertion (Enforce only). It
@@ -515,6 +521,7 @@ where
             proven_pubkey: proof.pubkey,
             assertion: None,
             admitted_at_mono: None,
+            admitted_at_storage: None,
             extra: proof.extra,
             signed: proof.signed,
         });
@@ -564,9 +571,12 @@ where
     let signed_key = Some(proof.pubkey);
 
     // NIP-FI §Deferred actions: capture a local monotonic instant right before
-    // the deny-set check (~20 ns, zero DB queries). Only `kind:30360` write
-    // transactions back-project it onto Postgres `clock_timestamp()`.
-    let admitted_at_mono = Some(std::time::Instant::now());
+    // the deny-set check and project it against the in-memory calibrated anchor
+    // (~20 ns, zero DB queries). Only `kind:30360` write transactions fall back
+    // to reading Postgres `clock_timestamp()` if the anchor is cold or stale.
+    let now_mono = std::time::Instant::now();
+    let admitted_at_mono = Some(now_mono);
+    let admitted_at_storage = owner_state.and_then(|s| s.project_storage_admission_time(now_mono));
 
     // Step 7: deny-map check.
     check_enforce_deny_set(deny_map, &assertion, Some(proof.pubkey))
@@ -600,6 +610,7 @@ where
         proven_pubkey: proof.pubkey,
         assertion: Some(assertion),
         admitted_at_mono,
+        admitted_at_storage,
         extra: proof.extra,
         signed: proof.signed,
     })
@@ -1000,6 +1011,7 @@ mod tests {
                 proven_pubkey: any_pubkey(),
                 assertion: None,
                 admitted_at_mono: None,
+                admitted_at_storage: None,
                 extra: (),
                 signed,
             };
