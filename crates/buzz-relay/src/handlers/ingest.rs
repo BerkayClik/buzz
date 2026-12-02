@@ -2506,23 +2506,24 @@ pub(crate) struct DeferredNipFi {
     pub issuer: String,
     pub iat_secs: i64,
     pub iat_nanos: i32,
-    /// Durable-storage admission instant `(secs, nanos)`. `None` fails closed
-    /// on deferred-action acceptance (no pod-local `Utc::now()` fallback).
-    pub admission_time: Option<(i64, i32)>,
+    /// Local monotonic instant captured no later than the NIP-FI deny-set check
+    /// (back-projected onto Postgres `clock_timestamp()` inside
+    /// `store_schedule_instruction`). `None` fails closed on acceptance.
+    pub admitted_at_mono: Option<std::time::Instant>,
     pub owner: Option<[u8; 32]>,
 }
 
 impl DeferredNipFi {
     pub(crate) fn from_assertion(
         assertion: &buzz_auth::VerifiedAssertion,
-        admission_time: Option<(i64, i32)>,
+        admitted_at_mono: Option<std::time::Instant>,
     ) -> Self {
         let iat = assertion.issued_at();
         Self {
             issuer: assertion.identity().issuer().to_string(),
             iat_secs: iat.timestamp(),
             iat_nanos: iat.timestamp_subsec_nanos() as i32,
-            admission_time,
+            admitted_at_mono,
             owner: assertion.owner().map(|pk| pk.to_bytes()),
         }
     }
@@ -4076,7 +4077,7 @@ async fn ingest_event_in_mode(
         // One commit stores the message and ends its schedule as sent, and it
         // applies only while the schedule is pending at the released generation.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        let Some((stored_event, inserted, snapshots)) = super::scheduled_release::store(
+        let (stored_event, inserted, snapshots) = match super::scheduled_release::store(
             tenant,
             state,
             &event,
@@ -4086,12 +4087,24 @@ async fn ingest_event_in_mode(
             release,
         )
         .await?
-        else {
-            return Ok(IngestResult {
-                event_id: event_id_hex,
-                accepted: false,
-                message: "schedule is no longer pending".into(),
-            });
+        {
+            super::scheduled_release::StoreOutcome::Stored(stored_event, inserted, snapshots) => {
+                (*stored_event, inserted, snapshots)
+            }
+            super::scheduled_release::StoreOutcome::AlreadyEnded => {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted: false,
+                    message: "schedule is no longer pending".into(),
+                });
+            }
+            super::scheduled_release::StoreOutcome::Disconnected => {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted: false,
+                    message: "disconnected".into(),
+                });
+            }
         };
         dm_snapshots = snapshots;
         (stored_event, inserted)

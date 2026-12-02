@@ -440,7 +440,8 @@ async fn a_release_waits_for_its_turn_and_not_past_its_window() {
     assert_eq!(outcome(&b, &address).await, Some("missed".into()));
     b.switches.set(ACCEPTING_FLAG, true);
 
-    // A hold that outlives its process lapses, and the schedule is sent.
+    // A backoff hold (`claimed_until`) defers release until it lapses, and then
+    // the next pass sends the schedule.
     let due = b.now + 3600;
     let held = note(&b, b.channel, due, "held", &[]);
     let address = schedule(&b, &held).await;
@@ -449,17 +450,12 @@ async fn a_release_waits_for_its_turn_and_not_past_its_window() {
         schedule_id: &address,
         generation: 1,
     };
-    let read_before_the_hold = state.db.due_schedules(due, None, 10).await.expect("due");
-    assert_eq!(read_before_the_hold.len(), 1);
     let claimed = state
         .db
         .claim_schedule(community, &pending, due, due + 30)
         .await
         .expect("claim");
     assert!(claimed);
-    release(state, &read_before_the_hold[0], due)
-        .await
-        .expect("release");
     pass(state, due + 29).await;
     assert!(stored(&b, &[&held]).await.is_empty());
     pass(state, due + 30).await;
@@ -712,11 +708,13 @@ async fn two_releases_racing_after_hold_lapses_post_message_once() {
     .expect("status B");
     let rel_a = super::scheduled_release::Release {
         schedule: sched,
+        due_nip_fi: None,
         status: &status_a,
         now: due + 10,
     };
     let rel_b = super::scheduled_release::Release {
         schedule: sched,
+        due_nip_fi: None,
         status: &status_b,
         now: due + 11,
     };
@@ -873,9 +871,18 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
             .expect("8 bytes"),
     );
 
+    // Give each replica its own shutdown token so we can test graceful SIGTERM
+    // resignation on `first` without cancelling `standby`.
+    let mut first_state = (*b.f.state).clone();
+    first_state.scheduled_release_cancel = tokio_util::sync::CancellationToken::new();
+    let first_state = Arc::new(first_state);
+    let mut standby_state = (*b.f.state).clone();
+    standby_state.scheduled_release_cancel = tokio_util::sync::CancellationToken::new();
+    let standby_state = Arc::new(standby_state);
+
     // Start the first replica with a 60s backstop and a short 100ms follower check.
     let first = tokio::spawn(run_leader_loop(
-        Arc::clone(&b.f.state),
+        Arc::clone(&first_state),
         lock_key,
         Duration::from_secs(60),
         Duration::from_millis(100),
@@ -902,7 +909,7 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
     }
 
     let standby = tokio::spawn(run_leader_loop(
-        Arc::clone(&b.f.state),
+        Arc::clone(&standby_state),
         lock_key,
         Duration::from_secs(60),
         Duration::from_millis(100),
@@ -925,10 +932,13 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Abort the active leader; the standby replica must acquire the released
-    // session lock and deliver the next near-term schedule.
-    first.abort();
-    let _ = first.await;
+    // Trigger graceful shutdown on the active leader: it must exit cleanly and
+    // resign the session lock immediately so standby takes over.
+    first_state.begin_shutdown();
+    tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .expect("leader must resign promptly on begin_shutdown()")
+        .expect("leader task must exit cleanly");
 
     let due2 = chrono::Utc::now().timestamp() + 1;
     let msg2 = note(&b, b.channel, due2, "delivered after failover", &[]);
@@ -944,6 +954,9 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    standby.abort();
-    let _ = standby.await;
+    standby_state.begin_shutdown();
+    tokio::time::timeout(Duration::from_secs(2), standby)
+        .await
+        .expect("standby must resign promptly on begin_shutdown()")
+        .expect("standby task must exit cleanly");
 }

@@ -500,11 +500,15 @@ Relay-owned write APIs provide the supported mutation path for tenant data:
   the one deliberate exception is `Db::record_nip_fi_disconnect_and_cancel`,
   which `docs/nips/NIP-FI.md` § *Deferred actions* requires to record an
   issuer disconnect and cancel matching pending scheduled sends across all
-  communities in one atomic transaction. It admits every affected community
-  through `AdmittedTx::try_admit` in ascending `community_id` order under the
-  exclusive issuer lock, skips permanently tombstoned or missing communities,
-  and rolls back (failing closed) if any affected community is reversibly
-  write-fenced (`quiescing`/`fenced`).
+  active communities in one atomic transaction. It acquires a disconnect-only
+  issuer capacity lock and per-`(issuer, target)` exclusive lock, admits each
+  affected community through `AdmittedTx::try_admit` in ascending
+  `community_id` order, and skips missing, tombstoned, or write-fenced
+  (`quiescing`/`fenced`) communities so a community undergoing deletion never
+  blocks revoking a user's live sessions elsewhere; if a fenced community later
+  aborts back to `active`, release re-checks `nip_fi_disconnects` against the
+  stored `admitted_at` timestamp and cancels any fenced send instead of
+  delivering it.
   The universal per-table write-fence triggers and their functions have been
   retired after writer coverage and fleet gates. New tenant-owned tables rely
   on this admission alone.

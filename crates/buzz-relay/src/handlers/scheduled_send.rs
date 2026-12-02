@@ -12,7 +12,6 @@ use buzz_db::scheduled_send::{
 use buzz_feature_flags::{BooleanFlag, EvaluationContext};
 use buzz_pubsub::EventTopic;
 use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
-use serde::de::IgnoredAny;
 use serde::Deserialize;
 
 use super::ingest::{DeferredActionAdmission, IngestAuth, IngestError};
@@ -207,17 +206,19 @@ fn decimal(value: &str) -> Option<i64> {
 
 /// The members of a signed event. A plaintext with a missing, repeated or
 /// additional member does not deserialize.
+/// Single-pass strict Nostr event JSON deserializer: any missing, repeated, or
+/// extra JSON member is rejected by `deny_unknown_fields`, avoiding a double
+/// parse of up to 384 KiB of JSON.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct SignedEventMembers {
-    id: IgnoredAny,
-    pubkey: IgnoredAny,
-    created_at: IgnoredAny,
-    kind: IgnoredAny,
-    tags: IgnoredAny,
-    content: IgnoredAny,
-    sig: IgnoredAny,
+struct StrictSignedEvent {
+    id: nostr::EventId,
+    pubkey: PublicKey,
+    created_at: Timestamp,
+    kind: Kind,
+    tags: nostr::Tags,
+    content: String,
+    sig: nostr::secp256k1::schnorr::Signature,
 }
 
 /// Parse the plaintext JSON message of an active instruction and check it
@@ -232,10 +233,17 @@ pub(crate) fn open_scheduled_message(
 ) -> Result<(Event, uuid::Uuid), String> {
     let plaintext = instruction.content.as_str();
     let refuse = |reason: &str| format!("invalid: message: {reason}");
-    serde_json::from_str::<SignedEventMembers>(plaintext)
-        .map_err(|_| refuse("not one signed event"))?;
-    let message: Event =
+    let strict: StrictSignedEvent =
         serde_json::from_str(plaintext).map_err(|_| refuse("not one signed event"))?;
+    let message = Event::new(
+        strict.id,
+        strict.pubkey,
+        strict.created_at,
+        strict.kind,
+        strict.tags,
+        strict.content,
+        strict.sig,
+    );
     if message.verify().is_err() {
         return Err(refuse("bad id or signature"));
     }
@@ -258,6 +266,30 @@ pub(crate) fn open_scheduled_message(
     }
     .ok_or_else(|| refuse("needs exactly one h tag naming a channel"))?;
     Ok((message, channel))
+}
+
+/// Run CPU-bound inner JSON parsing, inner Schnorr verification, and NIP-OA
+/// owner verification on Tokio's blocking pool so 384 KiB payloads do not
+/// starve async WS heartbeats.
+pub(crate) async fn open_and_verify_scheduled_message(
+    instruction: Event,
+    not_before: i64,
+    stored_owner: Option<PublicKey>,
+    admitted_nip_oa_auth_tag: Option<String>,
+) -> Result<(Event, uuid::Uuid), Result<String, String>> {
+    tokio::task::spawn_blocking(move || {
+        let (message, channel) = open_scheduled_message(&instruction, not_before).map_err(Ok)?;
+        verify_scheduled_message_owner(
+            &message,
+            stored_owner,
+            admitted_nip_oa_auth_tag.as_deref(),
+            not_before as u64,
+        )
+        .map_err(|reason| Ok(format!("invalid: message: {reason}")))?;
+        Ok((message, channel))
+    })
+    .await
+    .map_err(|e| Err(format!("error: verification task failed: {e}")))?
 }
 
 /// Enforce NIP-SL §Acceptance checks owner-credential time bounds (evaluated
@@ -442,12 +474,28 @@ pub(crate) async fn accept(
     let community = tenant.community();
     let author = event.pubkey.to_bytes();
 
+    // Cheap in-memory gate before touching the writer pool: refuse active
+    // instructions immediately when the relay cannot run Send Later or when
+    // Send Later is completely off for this community (preserving empty-content
+    // cancels and drain-mode duplicate resends).
+    if !relay_can_run_send_later(state)
+        || (!is_enabled(state, community) && !event.content.is_empty())
+    {
+        return Err(refused("restricted: send later disabled"));
+    }
+
     // Check 2 (NIP-SL): a resent instruction that already is the head of its
     // address is confirmed whatever its age, ahead of timestamp drift (check 3).
-    let d_tag = event.tags.iter().find_map(|tag| match tag.as_slice() {
-        [name, value] if name == "d" && is_schedule_id(value) => Some(value.as_str()),
-        _ => None,
-    });
+    // Skip the DB read when content exceeds `MAX_CONTENT_LEN` since no stored
+    // head can match it; check 3 then check 4 will refuse in spec order.
+    let d_tag = (event.content.len() <= MAX_CONTENT_LEN)
+        .then(|| {
+            event.tags.iter().find_map(|tag| match tag.as_slice() {
+                [name, value] if name == "d" && is_schedule_id(value) => Some(value.as_str()),
+                _ => None,
+            })
+        })
+        .flatten();
     let head = match d_tag {
         Some(schedule_id) => state
             .db
@@ -482,14 +530,22 @@ pub(crate) async fn accept(
         return accepted(outcome);
     }
 
-    let db_owner = state
-        .db
-        .get_agent_channel_policy(community, &author)
-        .await
-        .map_err(internal)?
-        .and_then(|(_, owner)| owner)
-        .and_then(|owner| <[u8; 32]>::try_from(owner).ok());
-    let stored_owner = deferred.and_then(|d| d.admitted_owner).or(db_owner);
+    // Only query `get_agent_channel_policy` when `admitted_owner` is absent AND
+    // the owner is actually needed (active instructions or NIP-FI cancels).
+    let admitted_owner = deferred.and_then(|d| d.admitted_owner);
+    let need_owner =
+        instruction.form != Form::Cancel || deferred.and_then(|d| d.nip_fi.as_ref()).is_some();
+    let stored_owner = if admitted_owner.is_some() || !need_owner {
+        admitted_owner
+    } else {
+        state
+            .db
+            .get_agent_channel_policy(community, &author)
+            .await
+            .map_err(internal)?
+            .and_then(|(_, owner)| owner)
+            .and_then(|owner| <[u8; 32]>::try_from(owner).ok())
+    };
 
     let active = match instruction.form {
         Form::Cancel => None,
@@ -507,18 +563,20 @@ pub(crate) async fn accept(
             if not_before > now + MAX_NOT_BEFORE_DELTA {
                 return Err(refused("invalid: not_before too far"));
             }
-            let (message, channel) =
-                open_scheduled_message(event, not_before).map_err(IngestError::Rejected)?;
             let stored_owner_pk = stored_owner
                 .as_ref()
                 .and_then(|bytes| PublicKey::from_slice(bytes).ok());
-            verify_scheduled_message_owner(
-                &message,
+            let (message, channel) = open_and_verify_scheduled_message(
+                event.clone(),
+                not_before,
                 stored_owner_pk,
-                deferred.and_then(|d| d.nip_oa_auth_tag.as_deref()),
-                not_before as u64,
+                deferred.and_then(|d| d.nip_oa_auth_tag.clone()),
             )
-            .map_err(|reason| refused(&format!("invalid: message: {reason}")))?;
+            .await
+            .map_err(|err| match err {
+                Ok(reason) => IngestError::Rejected(reason),
+                Err(internal_err) => IngestError::Internal(internal_err),
+            })?;
             super::ingest::check_scheduled_message(state, tracer, tenant, message, auth.clone())
                 .await
                 .map_err(scheduled_message_refusal)?;
@@ -531,19 +589,20 @@ pub(crate) async fn accept(
     };
     let nip_fi = match deferred.and_then(|d| d.nip_fi.as_ref()) {
         Some(fi) => {
-            let Some((admission_secs, admission_nanos)) = fi.admission_time else {
-                // Fail closed: never compare pod-local wall clocks against
-                // Postgres `recorded_at` in NIP-FI §Deferred actions.
+            let Some(admitted_at_mono) = fi.admitted_at_mono else {
+                // Fail closed: never accept a NIP-FI deferred action without a
+                // recorded monotonic admission instant for storage-clock back-projection.
                 return Err(IngestError::Internal(
-                    "error: missing NIP-FI storage admission time".into(),
+                    "error: missing NIP-FI admission instant".into(),
                 ));
             };
             Some(NipFiAdmissionContext {
                 issuer: fi.issuer.as_str(),
                 iat_secs: fi.iat_secs,
                 iat_nanos: fi.iat_nanos,
-                admission_secs,
-                admission_nanos,
+                admission: buzz_db::scheduled_send::NipFiAdmissionTime::Elapsed(
+                    admitted_at_mono.elapsed(),
+                ),
                 admission_owner: fi.owner.or(stored_owner),
             })
         }

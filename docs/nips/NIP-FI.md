@@ -548,20 +548,32 @@ record **fences** an admission when all of these hold:
 - The admission's proven key or recorded owner is the record's target pubkey.
 - The record's scope covers the admitting assertion.
 - The admission happened at or before `recorded_at`, or before `until`.
-  The relay MUST read every admission's time and `recorded_at` from one clock,
-  that of the durable storage, so that skew between processes cannot leave an
-  admission unfenced.  It MUST read an admission's time no later than it checks
-  the deny set for that admission, and count the connection's lifetime from
-  that time.  A pending action was stored before `recorded_at`, so this holds
-  for it without a stored admission time.
+  The relay MUST determine every admission's time and `recorded_at` on one
+  clock, that of the durable storage, so that wall-clock skew between processes
+  cannot leave an admission unfenced.  It MAY read the storage clock directly
+  no later than it checks the deny set, or record a local monotonic instant no
+  later than the deny-set check and reconstruct the admission's storage-clock
+  time inside the deferred-action write transaction as
+  `storage_now - elapsed - drift_margin(elapsed)` using a conservative bounded
+  drift margin biased early (with a matching retention cushion added to
+  `max(recorded_at, until) + L`).  The connection's lifetime is counted from
+  the admission instant.  A pending action was stored before `recorded_at`, so
+  this holds for it without a separate admission-time check unless it was
+  skipped while its community was write-fenced (in which case the relay MUST
+  re-check the disconnect record against the stored admission time before
+  executing the action).
 
 When a command passes step 7 of `VerifyCommandJwt`, the relay MUST commit one
 atomic change to that storage before it closes a connection or answers `200`.
 The change:
 
 1. Writes the command's disconnect record.
-2. Cancels every pending deferred action, in every community, whose admission
-   the record fences.
+2. Cancels every pending deferred action, in every active (non-write-fenced)
+   community, whose admission the record fences.  A community currently
+   write-fenced for deletion cannot execute deferred actions while fenced; if
+   its deletion is later aborted back to active, the relay MUST re-check
+   durable disconnect records before executing any pending action stored in it
+   and cancel fenced actions instead of executing them.
 
 If the change does not commit, or would exceed a bound below, the relay MUST
 reject the command `503` and close no session.  An issuer that gets this `503`,

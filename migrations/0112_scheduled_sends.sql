@@ -8,9 +8,11 @@ SET LOCAL lock_timeout = '5s';
 -- Per-author writes serialize on a transaction advisory lock for pending quota
 -- and ended-instruction retention. A process that takes up a due schedule holds
 -- it until `claimed_until`, and the others leave it alone until then.
--- Under NIP-FI, `issuer`, `iat_secs` and `iat_nanos` record the admitting
--- assertion so a disconnect command can match on them atomically across all
--- communities.
+-- Under NIP-FI, `issuer`, `iat_secs`/`iat_nanos`, and `admitted_at_secs`/
+-- `admitted_at_nanos` record the admitting assertion and its storage-clock
+-- admission instant so a disconnect command can match on them atomically
+-- across all active communities, and release can re-check disconnect records
+-- if a write-fenced community later aborts deletion back to active.
 CREATE TABLE scheduled_sends (
     community_id UUID NOT NULL,
     author BYTEA NOT NULL CHECK (length(author) = 32),
@@ -27,6 +29,8 @@ CREATE TABLE scheduled_sends (
     issuer TEXT,
     iat_secs BIGINT,
     iat_nanos INTEGER CHECK (iat_nanos IS NULL OR (iat_nanos >= 0 AND iat_nanos < 1000000000)),
+    admitted_at_secs BIGINT,
+    admitted_at_nanos INTEGER CHECK (admitted_at_nanos IS NULL OR (admitted_at_nanos >= 0 AND admitted_at_nanos < 1000000000)),
     owner BYTEA CHECK (owner IS NULL OR length(owner) = 32),
     ended_at BIGINT,
     status_id BYTEA CHECK (status_id IS NULL OR length(status_id) = 32),
@@ -35,14 +39,30 @@ CREATE TABLE scheduled_sends (
     -- Written with IS NULL: pgschema drops a table CHECK that contains IS NOT NULL.
     CONSTRAINT scheduled_sends_pending_not_ended CHECK ((state = 'pending') = (ended_at IS NULL)),
     CONSTRAINT scheduled_sends_issuer_has_iat CHECK ((issuer IS NULL) = (iat_secs IS NULL)),
-    CONSTRAINT scheduled_sends_iat_complete CHECK ((iat_secs IS NULL) = (iat_nanos IS NULL))
+    CONSTRAINT scheduled_sends_iat_complete CHECK ((iat_secs IS NULL) = (iat_nanos IS NULL)),
+    CONSTRAINT scheduled_sends_issuer_has_admitted CHECK ((issuer IS NULL) = (admitted_at_secs IS NULL)),
+    CONSTRAINT scheduled_sends_admitted_complete CHECK ((admitted_at_secs IS NULL) = (admitted_at_nanos IS NULL))
 );
-CREATE INDEX idx_scheduled_sends_work ON scheduled_sends (state, status_id, not_before);
-CREATE INDEX idx_scheduled_sends_ended ON scheduled_sends (ended_at);
-CREATE INDEX idx_scheduled_sends_channel ON scheduled_sends (community_id, channel_id);
-CREATE INDEX idx_scheduled_sends_owner ON scheduled_sends (community_id, owner);
-CREATE INDEX idx_scheduled_sends_issuer_author ON scheduled_sends (issuer, author);
-CREATE INDEX idx_scheduled_sends_issuer_owner ON scheduled_sends (issuer, owner);
+CREATE INDEX idx_scheduled_sends_pending_due
+    ON scheduled_sends (not_before, community_id, author, schedule_id) WHERE state = 'pending';
+CREATE INDEX idx_scheduled_sends_awaiting_status
+    ON scheduled_sends (not_before) WHERE state = 'cancelled' AND status_id IS NULL;
+CREATE INDEX idx_scheduled_sends_author_pending
+    ON scheduled_sends (community_id, author) WHERE state = 'pending';
+CREATE INDEX idx_scheduled_sends_author_ended_text
+    ON scheduled_sends (community_id, author, ended_at DESC, schedule_id) WHERE instruction_stored AND state <> 'pending';
+CREATE INDEX idx_scheduled_sends_expire_text
+    ON scheduled_sends (ended_at, community_id) WHERE instruction_stored AND state IN ('failed', 'missed');
+CREATE INDEX idx_scheduled_sends_expire_status
+    ON scheduled_sends (ended_at, community_id) WHERE ended_at IS NOT NULL AND NOT (state = 'cancelled' AND status_id IS NULL);
+CREATE INDEX idx_scheduled_sends_channel
+    ON scheduled_sends (community_id, channel_id) WHERE state = 'pending';
+CREATE INDEX idx_scheduled_sends_owner
+    ON scheduled_sends (community_id, owner) WHERE state = 'pending';
+CREATE INDEX idx_scheduled_sends_issuer_author
+    ON scheduled_sends (issuer, author) WHERE state = 'pending';
+CREATE INDEX idx_scheduled_sends_issuer_owner
+    ON scheduled_sends (issuer, owner) WHERE state = 'pending';
 
 -- NIP-FI disconnect records for deferred actions, keyed by issuer and not
 -- owned by a community: one disconnect covers every community of its issuer.

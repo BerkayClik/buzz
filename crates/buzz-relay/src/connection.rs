@@ -368,19 +368,20 @@ pub(crate) fn compute_session_deadline(
 fn build_nip_fi_gate(
     state: &AppState,
     deadline: Option<chrono::DateTime<chrono::Utc>>,
-    connection_time: chrono::DateTime<chrono::Utc>,
+    admitted_at_mono: std::time::Instant,
     cancel: &CancellationToken,
 ) -> Arc<crate::nip_fi_gate::SessionAdmissionGate> {
     let Some(deadline) = deadline else {
         return crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone());
     };
-    let adm_time = state.config.nip_fi.deferred_actions_enabled.then_some((
-        connection_time.timestamp(),
-        connection_time.timestamp_subsec_nanos() as i32,
-    ));
-    crate::nip_fi_gate::SessionAdmissionGate::new_with_admission_time(
+    let adm_mono = state
+        .config
+        .nip_fi
+        .deferred_actions_enabled
+        .then_some(admitted_at_mono);
+    crate::nip_fi_gate::SessionAdmissionGate::new_with_admitted_mono(
         deadline,
-        adm_time,
+        adm_mono,
         cancel.clone(),
     )
 }
@@ -410,6 +411,7 @@ pub(crate) async fn handle_connection(
         nip_fi_shadow,
         shadow_line,
         connection_time,
+        std::time::Instant::now(),
         None,
     )
     .await;
@@ -428,6 +430,7 @@ pub(crate) async fn handle_connection_with_permit(
     nip_fi_shadow: Option<Arc<crate::nip_fi_shadow_session::ShadowSession>>,
     shadow_line: Option<crate::nip_fi_shadow::PendingLine>,
     connection_time: chrono::DateTime<chrono::Utc>,
+    admitted_at_mono: std::time::Instant,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     // Held through bootstrap, the active handler and any refusal drain, so a
@@ -468,7 +471,7 @@ pub(crate) async fn handle_connection_with_permit(
             state.config.nip_fi.max_connection_lifetime(),
         )
     });
-    let pre_gate = build_nip_fi_gate(&state, pre_session_deadline, connection_time, &cancel);
+    let pre_gate = build_nip_fi_gate(&state, pre_session_deadline, admitted_at_mono, &cancel);
     let (pre_terminal_ctrl_tx, pre_terminal_ctrl_rx) = mpsc::channel::<WsMessage>(1);
     let control = CommunityConnectionControl::new(cancel).with_client_ip(client_ip);
     if let Some(assertion) = &nip_fi_assertion {
@@ -664,8 +667,9 @@ async fn handle_active_connection(
     // Fix 3: when pre_built, use the already-armed pre_nip_fi_gate (created
     // before bootstrap in `handle_connection`) so the deadline is enforced
     // across the full session lifecycle.
-    let nip_fi_gate = pre_nip_fi_gate
-        .unwrap_or_else(|| build_nip_fi_gate(&state, session_deadline, connection_time, &cancel));
+    let nip_fi_gate = pre_nip_fi_gate.unwrap_or_else(|| {
+        build_nip_fi_gate(&state, session_deadline, std::time::Instant::now(), &cancel)
+    });
 
     let conn = Arc::new(ConnectionState {
         refusal_budget: Arc::clone(&close.refusals),

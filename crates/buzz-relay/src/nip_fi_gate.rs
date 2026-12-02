@@ -91,9 +91,11 @@ pub(crate) struct SessionAdmissionGate {
     ///
     /// `None` means off-mode: no deadline, gate never self-expires.
     pub deadline: Option<DateTime<Utc>>,
-    /// Durable storage clock instant `(secs, nanos)` sampled no later than the
-    /// NIP-FI deny-set check for this connection (NIP-FI §Deferred actions).
-    pub(crate) admission_time: Option<(i64, i32)>,
+    /// Local monotonic instant captured no later than the NIP-FI deny-set
+    /// check for this connection (NIP-FI §Deferred actions). Back-projected
+    /// onto Postgres `clock_timestamp()` inside `store_schedule_instruction`
+    /// only when a `kind:30360` arrives — zero DB queries on WS upgrade.
+    pub(crate) admitted_at_mono: Option<std::time::Instant>,
     /// NIP-OA `auth` tag JSON that proved the agent's owner at NIP-42 AUTH, if any.
     nip_oa_auth_tag: std::sync::Mutex<Option<String>>,
     phase: Arc<RwLock<SessionPhase>>,
@@ -103,18 +105,18 @@ pub(crate) struct SessionAdmissionGate {
 impl SessionAdmissionGate {
     /// Create a gate with the given deadline.
     pub(crate) fn new(deadline: DateTime<Utc>, cancel: CancellationToken) -> Arc<Self> {
-        Self::new_with_admission_time(deadline, None, cancel)
+        Self::new_with_admitted_mono(deadline, None, cancel)
     }
 
-    /// Create a gate with the given deadline and durable-storage admission time.
-    pub(crate) fn new_with_admission_time(
+    /// Create a gate with the given deadline and monotonic admission instant.
+    pub(crate) fn new_with_admitted_mono(
         deadline: DateTime<Utc>,
-        admission_time: Option<(i64, i32)>,
+        admitted_at_mono: Option<std::time::Instant>,
         cancel: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
             deadline: Some(deadline),
-            admission_time,
+            admitted_at_mono,
             nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,
@@ -126,7 +128,7 @@ impl SessionAdmissionGate {
     pub(crate) fn off_mode(cancel: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             deadline: None,
-            admission_time: None,
+            admitted_at_mono: None,
             nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,

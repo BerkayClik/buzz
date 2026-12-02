@@ -961,29 +961,32 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         }
     };
 
-    let deferred = super::ingest::DeferredActionAdmission {
-        nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {
-            super::ingest::DeferredNipFi::from_assertion(a, conn.nip_fi_gate.admission_time)
-        }),
-        nip_oa_auth_tag: conn.nip_fi_gate.nip_oa_auth_tag(),
-        admitted_owner: conn
-            .nip_fi_assertion
-            .as_ref()
-            .and_then(|a| a.owner().map(|pk| pk.to_bytes()))
-            .or_else(|| match conn.auth_state_snapshot() {
-                crate::connection::AuthState::Authenticated(ctx) => {
-                    ctx.agent_owner_pubkey.map(|pk| pk.to_bytes())
-                }
-                _ => None,
+    // Only `kind:30360` consumes `DeferredActionAdmission`; avoid locking
+    // `nip_fi_gate` / `auth_state` or allocating strings on ordinary live events.
+    let deferred = (u32::from(event.kind.as_u16()) == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
+        .then(|| super::ingest::DeferredActionAdmission {
+            nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {
+                super::ingest::DeferredNipFi::from_assertion(a, conn.nip_fi_gate.admitted_at_mono)
             }),
-    };
+            nip_oa_auth_tag: conn.nip_fi_gate.nip_oa_auth_tag(),
+            admitted_owner: conn
+                .nip_fi_assertion
+                .as_ref()
+                .and_then(|a| a.owner().map(|pk| pk.to_bytes()))
+                .or_else(|| match conn.auth_state_snapshot() {
+                    crate::connection::AuthState::Authenticated(ctx) => {
+                        ctx.agent_owner_pubkey.map(|pk| pk.to_bytes())
+                    }
+                    _ => None,
+                }),
+        });
 
     match super::ingest::ingest_event_with_deferred_admission(
         &state,
         &conn.tenant,
         event,
         ingest_auth,
-        Some(deferred),
+        deferred,
     )
     .await
     {

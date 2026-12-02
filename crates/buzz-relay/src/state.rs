@@ -1506,6 +1506,12 @@ pub struct AppState {
     pub community_revalidator_cancel: CancellationToken,
     /// Cancels push claims and in-flight delivery on process shutdown.
     pub push_cancel: CancellationToken,
+    /// Cancels the NIP-SL scheduled-send release leader on graceful shutdown so
+    /// in-flight releases finish `commit() + deliver()` and the session lock is
+    /// released immediately instead of being held through drain.
+    pub scheduled_release_cancel: CancellationToken,
+    /// Coalesces burst cross-pod Redis wake nudges (`(published_at, wake_at)`).
+    last_scheduled_wake_publish: Arc<std::sync::Mutex<Option<(std::time::Instant, i64)>>>,
     /// Test/telemetry counter for archive disconnect publication attempts.
     pub community_disconnect_publish_attempts: Arc<AtomicU64>,
     /// Semaphore limiting total concurrent connections.
@@ -1885,6 +1891,8 @@ impl AppState {
             community_connections: Arc::new(CommunityConnectionRegistry::new()),
             community_revalidator_cancel: CancellationToken::new(),
             push_cancel: CancellationToken::new(),
+            scheduled_release_cancel: CancellationToken::new(),
+            last_scheduled_wake_publish: Arc::new(std::sync::Mutex::new(None)),
             community_disconnect_publish_attempts: Arc::new(AtomicU64::new(0)),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             handler_semaphore: Arc::new(Semaphore::new(max_concurrent_handlers)),
@@ -2034,6 +2042,7 @@ impl AppState {
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.push_cancel.cancel();
+        self.scheduled_release_cancel.cancel();
         self.db.cancel_push_enqueue();
     }
 
@@ -2568,15 +2577,37 @@ impl AppState {
     /// work is actionable at or before `wake_at` (Unix seconds; `0` means now).
     ///
     /// Fire-and-forget: local receivers are notified synchronously so same-pod
-    /// wakes do not depend on Redis loopback, and cross-pod publication runs
-    /// asynchronously without blocking the request path. A dropped publish is
-    /// backstopped by the leader's bounded horizon sleep.
+    /// wakes do not depend on Redis loopback. Cross-pod Redis `PUBLISH` tasks
+    /// are coalesced within a 1-second window whenever an equal or earlier
+    /// `wake_at` was already published, bounding task/Redis churn during bursts.
     pub fn notify_scheduled_send_wake(&self, wake_at: i64) {
         if !crate::handlers::scheduled_send::relay_can_run_send_later(self) {
             return;
         }
         let wake = buzz_pubsub::ScheduledSendWake { wake_at };
         self.pubsub.notify_scheduled_send_wake_local(wake);
+        let should_publish = {
+            let mut guard = self
+                .last_scheduled_wake_publish
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            match *guard {
+                Some((prev_at, prev_wake))
+                    if now.duration_since(prev_at) < std::time::Duration::from_secs(1)
+                        && prev_wake <= wake_at =>
+                {
+                    false
+                }
+                _ => {
+                    *guard = Some((now, wake_at));
+                    true
+                }
+            }
+        };
+        if !should_publish {
+            return;
+        }
         let pubsub = Arc::clone(&self.pubsub);
         tokio::spawn(async move {
             if let Err(e) = pubsub.publish_scheduled_send_wake(wake).await {

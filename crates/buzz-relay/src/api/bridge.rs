@@ -23,9 +23,7 @@ use buzz_core::TenantContext;
 
 use crate::access::{AccessSlot, AuthResult};
 use crate::handlers::ingest::{IngestAuth, IngestError};
-use crate::nip_fi_http::{
-    admit_nip_fi_http_for_deferred_on_state, admit_nip_fi_http_on_state, Nip98Proof,
-};
+use crate::nip_fi_http::{admit_nip_fi_http_on_state, Nip98Proof};
 use crate::state::AppState;
 
 use super::{
@@ -127,7 +125,7 @@ impl ProvenCaller {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
         let deferred_nip_fi = admission.assertion().map(|a| {
-            crate::handlers::ingest::DeferredNipFi::from_assertion(a, admission.admission_time())
+            crate::handlers::ingest::DeferredNipFi::from_assertion(a, admission.admitted_at_mono())
         });
         let (event_id_bytes, signed_at) = admission.into_extra();
         Self {
@@ -1342,7 +1340,7 @@ pub async fn submit_event(
         bridge_strict_proof(&headers, "POST", &url, Some(&body), true)
     })
     .await;
-    let admission = admit_nip_fi_http_for_deferred_on_state(&state, &headers, &slot, || {
+    let admission = admit_nip_fi_http_on_state(&state, &headers, &slot, || {
         proof
             .record(verify_bridge_auth_with_options(
                 &slot,
@@ -1551,33 +1549,36 @@ async fn submit_event_authed(
                 message: String::new(),
             })
     } else {
-        // Populate the deferred NIP-OA credential only when NIP-OA actually
-        // verified the admitted owner and no NIP-FI token owner superseded it.
-        let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
-            (Some(owner.to_bytes()), None)
-        } else if let Some(tag) = auth_tag {
-            match super::relay_members::extract_nip_oa_owner(
-                &pubkey_bytes,
-                Some(tag),
-                signed_auth_created_at,
-            ) {
-                Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        let deferred = crate::handlers::ingest::DeferredActionAdmission {
-            nip_fi: caller.deferred_nip_fi.clone(),
-            nip_oa_auth_tag,
-            admitted_owner,
-        };
+        // Only `kind:30360` consumes `DeferredActionAdmission`; avoid parsing
+        // and running a redundant Schnorr verification on `x-auth-tag` for
+        // ordinary live events (`kind:9`, reactions, profiles, agent posts).
+        let deferred = (u32::from(event.kind.as_u16())
+            == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
+            .then(|| {
+                // Populate the deferred NIP-OA credential only when NIP-OA actually
+                // verified the admitted owner and no NIP-FI token owner superseded it.
+                let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
+                    (Some(owner.to_bytes()), None)
+                } else if let Some(tag) = auth_tag {
+                    match super::relay_members::extract_nip_oa_owner(
+                        &pubkey_bytes,
+                        Some(tag),
+                        signed_auth_created_at,
+                    ) {
+                        Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                crate::handlers::ingest::DeferredActionAdmission {
+                    nip_fi: caller.deferred_nip_fi.clone(),
+                    nip_oa_auth_tag,
+                    admitted_owner,
+                }
+            });
         crate::handlers::ingest::ingest_event_with_deferred_admission(
-            state,
-            tenant,
-            event,
-            auth,
-            Some(deferred),
+            state, tenant, event, auth, deferred,
         )
         .await
     };

@@ -475,6 +475,31 @@ pub async fn execute_ban_with_marker(
     actor_pubkey: &[u8],
     reason: Option<&str>,
 ) -> Result<bool> {
+    Ok(execute_ban_with_marker_counting_cancelled(
+        pool,
+        action_id,
+        lease_token,
+        community_id,
+        target_pubkey,
+        actor_pubkey,
+        reason,
+    )
+    .await?
+    .0)
+}
+
+/// [`execute_ban_with_marker`], also returning how many pending NIP-SL
+/// scheduled sends were cancelled in the same transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_ban_with_marker_counting_cancelled(
+    pool: &PgPool,
+    action_id: Uuid,
+    lease_token: Uuid,
+    community_id: CommunityId,
+    target_pubkey: &[u8],
+    actor_pubkey: &[u8],
+    reason: Option<&str>,
+) -> Result<(bool, u64)> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community_id,
@@ -503,7 +528,7 @@ pub async fn execute_ban_with_marker(
 
     if !owned {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok((false, 0));
     }
 
     // Acquire the action-row lock before evaluating the wall-clock expiry check.
@@ -535,7 +560,7 @@ pub async fn execute_ban_with_marker(
     crate::relay_invite::revoke_banned_issuer_invites(tx.conn(), community_id, target_pubkey)
         .await?;
     // The ban ends the pending scheduled sends of this key and of its agents.
-    crate::scheduled_send::cancel_schedules_in_transaction(
+    let cancelled = crate::scheduled_send::cancel_schedules_in_transaction(
         &mut tx,
         crate::scheduled_send::CancelTarget::Pubkey(target_pubkey),
         "banned",
@@ -563,11 +588,11 @@ pub async fn execute_ban_with_marker(
         // Lease was lost between the ownership check and the UPDATE (race), or
         // step_marker was already set by another driver. Roll back domain change.
         tx.rollback().await?;
-        return Ok(false);
+        return Ok((false, 0));
     }
 
     tx.commit().await?;
-    Ok(true)
+    Ok((true, cancelled))
 }
 
 /// Atomically execute a timeout mutation and commit the step marker in one
@@ -2166,6 +2191,34 @@ impl crate::Db {
         reason: Option<&str>,
     ) -> Result<bool> {
         execute_ban_with_marker(
+            &self.pool,
+            action_id,
+            lease_token,
+            community_id,
+            target_pubkey,
+            actor_pubkey,
+            reason,
+        )
+        .await
+    }
+
+    /// [`Db::execute_ban_with_marker`], also returning how many pending NIP-SL
+    /// scheduled sends were cancelled in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    #[datastore_span(
+        name = "execute_ban_with_marker_counting_cancelled",
+        system = "postgresql"
+    )]
+    pub async fn execute_ban_with_marker_counting_cancelled(
+        &self,
+        action_id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        community_id: CommunityId,
+        target_pubkey: &[u8],
+        actor_pubkey: &[u8],
+        reason: Option<&str>,
+    ) -> Result<(bool, u64)> {
+        execute_ban_with_marker_counting_cancelled(
             &self.pool,
             action_id,
             lease_token,

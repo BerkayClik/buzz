@@ -364,7 +364,7 @@ pub async fn ban_member(
     actor: &[u8],
     reason: Option<&str>,
     expires_at: Option<DateTime<Utc>>,
-) -> Result<()> {
+) -> Result<u64> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,
@@ -394,7 +394,7 @@ pub async fn ban_member(
     .await?;
     crate::relay_invite::revoke_banned_issuer_invites(tx.conn(), community, pubkey).await?;
     // The ban ends the pending scheduled sends of this key and of its agents.
-    crate::scheduled_send::cancel_schedules_in_transaction(
+    let cancelled = crate::scheduled_send::cancel_schedules_in_transaction(
         &mut tx,
         crate::scheduled_send::CancelTarget::Pubkey(pubkey),
         "banned",
@@ -402,7 +402,7 @@ pub async fn ban_member(
     )
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(cancelled)
 }
 
 /// Lift a ban. Returns `false` if the member was not banned.
@@ -987,7 +987,8 @@ impl Db {
         .await
     }
 
-    /// Upsert a community ban for a member pubkey.
+    /// Upsert a community ban for a member pubkey. Returns the number of
+    /// pending scheduled sends cancelled in the same transaction.
     #[datastore_span(name = "ban_community_member", system = "postgresql")]
     pub async fn ban_community_member(
         &self,
@@ -996,7 +997,7 @@ impl Db {
         actor: &[u8],
         reason: Option<&str>,
         expires_at: Option<DateTime<Utc>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         ban_member(&self.pool, community, pubkey, actor, reason, expires_at).await
     }
 

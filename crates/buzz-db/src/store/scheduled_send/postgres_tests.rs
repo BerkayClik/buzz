@@ -130,8 +130,7 @@ fn fi_ctx<'a>(
         issuer,
         iat_secs: iat.0,
         iat_nanos: iat.1,
-        admission_secs: adm.0,
-        admission_nanos: adm.1,
+        admission: NipFiAdmissionTime::Exact(adm.0, adm.1),
         admission_owner: owner,
     }
 }
@@ -216,9 +215,12 @@ impl Fixture {
             generation,
         };
         let status = status_event(&Keys::generate(), author, schedule);
-        let sent = mark_schedule_sent_in_transaction(&mut tx, &pending, &status, T)
-            .await
-            .expect("mark sent");
+        let sent = matches!(
+            mark_schedule_sent_in_transaction(&mut tx, &pending, None, &status, T)
+                .await
+                .expect("mark sent"),
+            MarkSentOutcome::Sent
+        );
         if sent {
             crate::event::insert_event_in_transaction(&mut tx, message, None)
                 .await
@@ -1001,13 +1003,16 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
         .expect("publish surviving cancellation"));
 }
 
-/// NIP-FI §Deferred actions: a disconnect MUST NOT skip a reversibly fenced
-/// (`quiescing`/`fenced`) community and commit 200 (an operator could abort
-/// deletion back to `active` and release the uncancelled send). It MUST roll
-/// back and fail closed, while permanently tombstoned communities are skipped.
+/// NIP-FI §Deferred actions: a write-fenced (`quiescing`/`fenced`) community
+/// undergoing deletion MUST NOT block committing a disconnect record or
+/// cancelling sends in active communities. If the fenced community later aborts
+/// deletion back to `active`, `mark_schedule_sent_in_transaction` re-checks
+/// `nip_fi_disconnects` against the stored `admitted_at` instant and returns
+/// `Disconnected` for the fenced send, while a fresh reconnect admitted after
+/// a past-`until` disconnect still sends normally.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn nip_fi_disconnect_fails_on_fenced_community_and_skips_tombstoned() {
+async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fence() {
     let f = fixture().await;
     let fenced = new_community(&f.db, "sched-fenced").await;
     let tombstoned = new_community(&f.db, "sched-tomb").await;
@@ -1032,61 +1037,92 @@ async fn nip_fi_disconnect_fails_on_fenced_community_and_skips_tombstoned() {
     crate::test_support::set_deletion_state(f.db.pool(), *fenced.as_uuid(), "quiescing").await;
     crate::test_support::set_deletion_state(f.db.pool(), *tombstoned.as_uuid(), "tombstone").await;
 
-    // Disconnect MUST fail closed (roll back everything, write no disconnect
-    // record, cancel nothing in the active community).
-    let err =
-        f.db.record_nip_fi_disconnect_and_cancel(
-            &issuer,
-            &author_bytes,
-            None,
-            now.0 + 3600,
-            0,
-            3600,
-            100,
-        )
-        .await
-        .expect_err("reversibly fenced community must fail disconnect closed");
-    assert!(matches!(err, DbError::AccessDenied(_)), "got {err:?}");
-    assert_eq!(f.state_in(f.community, &author, &s_active).await, "pending");
-    let records: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
-            .bind(&issuer)
-            .fetch_one(f.db.pool())
-            .await
-            .expect("count disconnects");
-    assert_eq!(
-        records, 0,
-        "failed disconnect must roll back its disconnect record"
-    );
-
-    // Once the reversible fence is aborted back to `active`, disconnect skips
-    // only the tombstoned community and cancels both active communities atomically.
-    crate::test_support::set_deletion_state(f.db.pool(), *fenced.as_uuid(), "active").await;
+    // Disconnect commits immediately: active community is cancelled, global
+    // disconnect record is persisted, and fenced/tombstoned communities do not
+    // block user revocation.
     let outcome =
         f.db.record_nip_fi_disconnect_and_cancel(
             &issuer,
             &author_bytes,
             None,
-            now.0 + 3600,
+            now.0 - 1, // past `until` so a fresh reconnect after `recorded_at` is allowed
             0,
             3600,
             100,
         )
         .await
-        .expect("disconnect succeeds once fenced community is active");
-    assert_eq!(outcome, DisconnectRecordOutcome::Recorded { cancelled: 2 });
+        .expect("disconnect must commit even when one community is write-fenced");
+    assert_eq!(outcome, DisconnectRecordOutcome::Recorded { cancelled: 1 });
     assert_eq!(
         f.state_in(f.community, &author, &s_active).await,
         "cancelled"
     );
-    assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "cancelled");
+    assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "pending");
+
+    // Abort deletion back to `active`: `due_schedules` now sees `s_fenced` with
+    // its stored NIP-FI `admitted_at`, and `mark_schedule_sent_in_transaction`
+    // MUST refuse with `Disconnected` instead of sending it.
+    crate::test_support::set_deletion_state(f.db.pool(), *fenced.as_uuid(), "active").await;
+    let due_row =
+        f.db.due_schedules(T, None, 1000)
+            .await
+            .expect("due")
+            .into_iter()
+            .find(|r| r.community_id == fenced && r.schedule_id == s_fenced)
+            .expect("un-fenced schedule visible");
+    let due_fi = DueNipFi {
+        issuer: due_row.issuer.as_deref().expect("issuer"),
+        iat_secs: due_row.iat_secs.expect("iat_secs"),
+        iat_nanos: due_row.iat_nanos.expect("iat_nanos"),
+        admitted_at_secs: due_row.admitted_at_secs.expect("admitted_at_secs"),
+        admitted_at_nanos: due_row.admitted_at_nanos.expect("admitted_at_nanos"),
+        owner: None,
+    };
+    let mut tx =
+        f.db.begin_event_write_transaction(fenced)
+            .await
+            .expect("begin tx");
+    let pending = PendingSchedule {
+        author: &author_bytes,
+        schedule_id: &s_fenced,
+        generation: 1,
+    };
+    let st = status_event(&Keys::generate(), &author, &s_fenced);
+    assert_eq!(
+        mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T)
+            .await
+            .expect("mark sent recheck"),
+        MarkSentOutcome::Disconnected,
+        "fenced schedule must be refused as Disconnected after deletion abort"
+    );
+    drop(tx);
+
+    // Kick-then-reconnect positive control: a fresh session admitted via
+    // monotonic back-projection (`Elapsed(5ms)`) AFTER `recorded_at` is NOT
+    // falsely fenced by the past-`until` disconnect and sends cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let s_fresh = schedule_id();
+    let fresh_fi = Some(NipFiAdmissionContext {
+        issuer: &issuer,
+        iat_secs: now.0 + 1,
+        iat_nanos: 0,
+        admission: NipFiAdmissionTime::Elapsed(std::time::Duration::from_millis(5)),
+        admission_owner: None,
+    });
+    let (_, fresh_outcome) =
+        store_gen1(&f.db, fenced, &author, &s_fresh, ACTIVE, fresh_fi, T).await;
+    assert_eq!(
+        fresh_outcome,
+        InstructionOutcome::Stored,
+        "fresh reconnect after past-until disconnect must not be blocked by drift margin"
+    );
 }
 
-/// Falsifying regression test for `lock_nip_fi_issuer`:
-/// 1. Proves `store_schedule_instruction` waits on the shared issuer advisory
-///    lock and `record_nip_fi_disconnect_and_cancel` waits on the exclusive
-///    issuer advisory lock (removing `lock_nip_fi_issuer` from either side fails
-///    deterministically).
+/// Falsifying regression test for `lock_nip_fi_target`:
+/// 1. Proves `store_schedule_instruction` waits on the shared per-`(issuer, target)`
+///    lock, `record_nip_fi_disconnect_and_cancel` waits on the exclusive
+///    per-`(issuer, target)` lock, AND an unrelated user on the same issuer is
+///    NOT blocked by another user's target lock.
 /// 2. Races concurrent acceptances and disconnects for the same `(issuer, author)`
 ///    and asserts a schedule NEVER ends up `pending` after a disconnect commits.
 #[tokio::test]
@@ -1095,19 +1131,37 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
     let f = fixture().await;
     let author = Keys::generate();
     let author_bytes = author.public_key().to_bytes();
+    let bystander = Keys::generate();
     let issuer = format!("https://issuer-lock-{}.example", Uuid::new_v4().simple());
     let now = f.db.storage_clock_now().await.expect("clock");
 
-    // 1a. Exclusive issuer lock blocks `store_schedule_instruction`.
+    // 1a. Exclusive per-target lock blocks `store_schedule_instruction` for
+    //     that target, while an unrelated user on the same issuer proceeds freely.
     {
         let mut hold_tx = f.db.pool().begin().await.expect("begin hold tx");
         sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('buzz_nip_fi_deferred:' || $1, 0))",
+            "SELECT pg_advisory_xact_lock(\
+                 hashtextextended('buzz_nip_fi_deferred:' || $1 || ':' || encode($2, 'hex'), 0))",
         )
         .bind(&issuer)
+        .bind(author_bytes.as_slice())
         .execute(&mut *hold_tx)
         .await
-        .expect("hold exclusive lock");
+        .expect("hold exclusive target lock");
+
+        // Unrelated user on the SAME issuer must not block!
+        let bystander_sched = schedule_id();
+        let (_, bystander_outcome) = store_gen1(
+            &f.db,
+            f.community,
+            &bystander,
+            &bystander_sched,
+            ACTIVE,
+            Some(fi_ctx(&issuer, (now.0 - 10, 0), now, None)),
+            T,
+        )
+        .await;
+        assert_eq!(bystander_outcome, InstructionOutcome::Stored);
 
         let (db, community, author_c, sched, iss) = (
             f.db.clone(),
@@ -1133,22 +1187,24 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
             tokio::time::timeout(std::time::Duration::from_millis(120), &mut accept_fut)
                 .await
                 .is_err(),
-            "store_schedule_instruction must block while exclusive issuer lock is held"
+            "store_schedule_instruction must block while exclusive target lock is held"
         );
         hold_tx.commit().await.expect("release exclusive lock");
         assert_eq!(accept_fut.await, InstructionOutcome::Stored);
     }
 
-    // 1b. Shared issuer lock blocks `record_nip_fi_disconnect_and_cancel`.
+    // 1b. Shared per-target lock blocks `record_nip_fi_disconnect_and_cancel`.
     {
         let mut hold_tx = f.db.pool().begin().await.expect("begin shared hold tx");
         sqlx::query(
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended('buzz_nip_fi_deferred:' || $1, 0))",
+            "SELECT pg_advisory_xact_lock_shared(\
+                 hashtextextended('buzz_nip_fi_deferred:' || $1 || ':' || encode($2, 'hex'), 0))",
         )
         .bind(&issuer)
+        .bind(author_bytes.as_slice())
         .execute(&mut *hold_tx)
         .await
-        .expect("hold shared lock");
+        .expect("hold shared target lock");
 
         let db = f.db.clone();
         let iss = issuer.clone();

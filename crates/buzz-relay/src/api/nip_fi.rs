@@ -7108,8 +7108,9 @@ return 'claimed'
                                     issuer: &issuer,
                                     iat_secs: now_secs,
                                     iat_nanos: 0,
-                                    admission_secs: now_secs,
-                                    admission_nanos: now_nanos,
+                                    admission: buzz_db::scheduled_send::NipFiAdmissionTime::Exact(
+                                        now_secs, now_nanos,
+                                    ),
                                     admission_owner: owner,
                                 }),
                                 max_pending: 100,

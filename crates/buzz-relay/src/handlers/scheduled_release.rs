@@ -20,21 +20,24 @@ use std::time::{Duration, Instant};
 
 use buzz_auth::LimitType;
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::scheduled_send::{CancelTarget, DueSchedule, PendingSchedule};
+use buzz_db::scheduled_send::{
+    CancelTarget, DueNipFi, DueSchedule, MarkSentOutcome, PendingSchedule,
+};
 use buzz_db::{DbError, SessionLeader};
 use buzz_pubsub::ScheduledSendWake;
 use futures_util::StreamExt;
 use nostr::{Event, PublicKey};
 use tokio::sync::broadcast;
-use tracing::{error, info, warn};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::ingest::{BanRefusal, ChannelWrite, IngestError};
 pub use super::scheduled_send::relay_can_run_send_later;
 use super::scheduled_send::{
-    deliver, is_enabled, open_scheduled_message, parse_instruction, status_event,
-    verify_scheduled_message_owner, Form, Instruction, Outcome, MAX_CONTENT_LEN, MAX_PENDING,
-    RELEASE_WINDOW, STATUS_RETENTION, TEXT_RETENTION,
+    deliver, is_enabled, open_and_verify_scheduled_message, parse_instruction, status_event, Form,
+    Instruction, Outcome, MAX_CONTENT_LEN, MAX_PENDING, RELEASE_WINDOW, STATUS_RETENTION,
+    TEXT_RETENTION,
 };
 use crate::state::AppState;
 
@@ -77,10 +80,23 @@ const RETRY_SECS: RangeInclusive<i64> = 5..=120;
 pub(crate) struct Release<'a> {
     /// The pending generation being released.
     pub schedule: PendingSchedule<'a>,
+    /// Stored NIP-FI admission metadata for release-time disconnect re-checking
+    /// (protects communities that aborted deletion back to `active`).
+    pub due_nip_fi: Option<DueNipFi<'a>>,
     /// Its `sent` status.
     pub status: &'a Event,
     /// The end time to record, seconds.
     pub now: i64,
+}
+
+/// Outcome of [`store`].
+pub(crate) enum StoreOutcome {
+    /// Message and `sent` status committed atomically.
+    Stored(Box<StoredEvent>, bool, Vec<StoredEvent>),
+    /// Schedule was no longer pending at the released generation.
+    AlreadyEnded,
+    /// Schedule's NIP-FI admission is fenced by a durable disconnect record.
+    Disconnected,
 }
 
 fn db_err(error: DbError) -> String {
@@ -92,9 +108,9 @@ fn count(outcome: &'static str) {
 }
 
 /// Store a released `message` and end its schedule as sent, in one
-/// transaction. Returns the stored message, whether it was new, and the DM
-/// snapshots to dispatch, or `None` when the schedule is no longer pending at
-/// the released generation; nothing is stored then.
+/// transaction. Returns [`StoreOutcome::AlreadyEnded`] or
+/// [`StoreOutcome::Disconnected`] when the transaction rolls back and nothing
+/// is stored.
 pub(crate) async fn store(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -103,7 +119,7 @@ pub(crate) async fn store(
     dm: Option<Uuid>,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
     release: &Release<'_>,
-) -> Result<Option<(StoredEvent, bool, Vec<StoredEvent>)>, IngestError> {
+) -> Result<StoreOutcome, IngestError> {
     let internal =
         |error: DbError| IngestError::Internal(format!("error: database error: {}", error.kind()));
     let mut tx = state
@@ -136,19 +152,23 @@ pub(crate) async fn store(
             (stored, inserted, Vec::new())
         }
     };
-    let sent = buzz_db::scheduled_send::mark_schedule_sent_in_transaction(
+    match buzz_db::scheduled_send::mark_schedule_sent_in_transaction(
         &mut tx,
         &release.schedule,
+        release.due_nip_fi,
         release.status,
         release.now,
     )
     .await
-    .map_err(internal)?;
-    if !sent {
-        return Ok(None);
+    .map_err(internal)?
+    {
+        MarkSentOutcome::Sent => {
+            tx.commit().await.map_err(internal)?;
+            Ok(StoreOutcome::Stored(Box::new(stored), inserted, snapshots))
+        }
+        MarkSentOutcome::AlreadyEnded => Ok(StoreOutcome::AlreadyEnded),
+        MarkSentOutcome::Disconnected => Ok(StoreOutcome::Disconnected),
     }
-    tx.commit().await.map_err(internal)?;
-    Ok(Some((stored, inserted, snapshots)))
 }
 
 /// Scale `base` down by up to 20% using `jitter_unit` in `[0.0, 1.0]`.
@@ -204,15 +224,17 @@ fn drain_wakes(wake_rx: &mut broadcast::Receiver<ScheduledSendWake>) {
     while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = wake_rx.try_recv() {}
 }
 
-/// Sleep until `initial_wait` elapses or a wake hint arrives with an earlier
-/// deadline. A lagged broadcast wakes immediately; a closed broadcast stops
-/// polling and waits out the remaining sleep cleanly without spinning.
+/// Sleep until `initial_wait` elapses, `cancel` fires, or a wake hint arrives
+/// with an earlier deadline. A lagged broadcast wakes immediately; a closed
+/// broadcast stops polling and waits out the remaining sleep cleanly without
+/// spinning.
 async fn wait_for_wake(
     initial_wait: Duration,
     wake_rx: &mut broadcast::Receiver<ScheduledSendWake>,
+    cancel: &CancellationToken,
     now_millis: &(dyn Fn() -> i64 + Sync),
 ) {
-    if initial_wait.is_zero() {
+    if initial_wait.is_zero() || cancel.is_cancelled() {
         return;
     }
     let mut deadline = tokio::time::Instant::now() + initial_wait;
@@ -221,10 +243,13 @@ async fn wait_for_wake(
     let mut wake_open = true;
     loop {
         if !wake_open {
-            sleep.as_mut().await;
-            return;
+            tokio::select! {
+                () = sleep.as_mut() => return,
+                () = cancel.cancelled() => return,
+            }
         }
         tokio::select! {
+            () = cancel.cancelled() => return,
             () = &mut sleep => return,
             recv = wake_rx.recv() => match recv {
                 Ok(ScheduledSendWake { wake_at }) => {
@@ -246,6 +271,13 @@ async fn wait_for_wake(
     }
 }
 
+async fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> bool {
+    tokio::select! {
+        () = cancel.cancelled() => true,
+        () = tokio::time::sleep(duration) => false,
+    }
+}
+
 fn record_leader_gauge(is_leader: bool) {
     metrics::gauge!("buzz_scheduled_release_is_leader").set(if is_leader { 1.0 } else { 0.0 });
 }
@@ -258,13 +290,22 @@ fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
-/// Release due schedules until the process stops. Intended for `tokio::spawn`.
+/// Release due schedules until graceful shutdown (`scheduled_release_cancel`).
+/// Intended for `tokio::spawn`.
+///
+/// Operational note: [`SessionLeader`] relies on Postgres session-scoped
+/// advisory locks; deployments should configure Postgres server-side
+/// `tcp_keepalives_idle` well below `RELEASE_WINDOW` (e.g. `<= 30s`) so a
+/// silent leader node crash releases the lock quickly.
 pub async fn run(state: Arc<AppState>) {
     if !relay_can_run_send_later(&state) {
         return;
     }
     // Spread pods across the startup window on boot / rolling restart.
-    tokio::time::sleep(STARTUP_JITTER_MAX.mul_f64(rand::random::<f64>())).await;
+    let jitter = STARTUP_JITTER_MAX.mul_f64(rand::random::<f64>());
+    if sleep_or_cancel(jitter, &state.scheduled_release_cancel).await {
+        return;
+    }
     run_leader_loop(
         state,
         SCHEDULED_RELEASE_LOCK_KEY,
@@ -275,7 +316,9 @@ pub async fn run(state: Arc<AppState>) {
 }
 
 /// Leader-elected horizon-sleep release loop with injectable lock key and
-/// intervals for Postgres integration tests.
+/// intervals for Postgres integration tests. Exits cleanly on
+/// `state.scheduled_release_cancel`, finishing any in-flight pass before
+/// dropping its [`SessionLeader`] guard.
 pub(crate) async fn run_leader_loop(
     state: Arc<AppState>,
     lock_key: i64,
@@ -284,13 +327,14 @@ pub(crate) async fn run_leader_loop(
 ) {
     let clock = || chrono::Utc::now().timestamp();
     let clock_millis = || chrono::Utc::now().timestamp_millis();
+    let cancel = state.scheduled_release_cancel.clone();
     let mut wake_rx = state.pubsub.subscribe_scheduled_send_wake();
     let mut leader: Option<SessionLeader> = None;
     let mut last_retention: Option<Instant> = None;
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
 
-    loop {
+    while !cancel.is_cancelled() {
         if let Some(guard) = leader.as_mut() {
             if !guard.is_live().await {
                 warn!("scheduled send leader lock session lost; re-electing");
@@ -309,7 +353,9 @@ pub(crate) async fn run_leader_loop(
                 Ok(None) => {
                     consecutive_failures = 0;
                     let pause = follower_pause(follower_poll, 0, rand::random::<f64>());
-                    tokio::time::sleep(pause).await;
+                    if sleep_or_cancel(pause, &cancel).await {
+                        break;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -320,10 +366,15 @@ pub(crate) async fn run_leader_loop(
                     );
                     let pause =
                         follower_pause(follower_poll, consecutive_failures, rand::random::<f64>());
-                    tokio::time::sleep(pause).await;
+                    if sleep_or_cancel(pause, &cancel).await {
+                        break;
+                    }
                     continue;
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            break;
         }
 
         // Drain stale wake hints before reading the DB so any write committed
@@ -336,12 +387,15 @@ pub(crate) async fn run_leader_loop(
                 if retention {
                     last_retention = Some(Instant::now());
                 }
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let next_wake = match state.db.next_schedule_wake_at(clock()).await {
                     Ok(db_next) => {
-                        if !outcome.had_claim_error {
-                            consecutive_failures = 0;
-                        } else {
+                        if outcome.had_unclaimed_error {
                             consecutive_failures = consecutive_failures.saturating_add(1);
+                        } else {
+                            consecutive_failures = 0;
                         }
                         min_opt(db_next, outcome.earliest_disabled_expiry)
                     }
@@ -352,25 +406,39 @@ pub(crate) async fn run_leader_loop(
                             "scheduled send next-wake lookup failed: {e}"
                         );
                         let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
-                        wait_for_wake(pause, &mut wake_rx, &clock_millis).await;
+                        wait_for_wake(pause, &mut wake_rx, &cancel, &clock_millis).await;
                         continue;
                     }
                 };
-                let wait = leader_wait_duration(clock_millis(), next_wake, backstop);
-                if outcome.had_claim_error && wait.is_zero() {
-                    let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
-                    wait_for_wake(pause, &mut wake_rx, &clock_millis).await;
-                } else {
-                    wait_for_wake(wait, &mut wake_rx, &clock_millis).await;
+                let mut wait = leader_wait_duration(clock_millis(), next_wake, backstop);
+                if outcome.had_unclaimed_error {
+                    // An unclaimed due row is excluded from `next_schedule_wake_at`
+                    // (to avoid disabled-community hot spins). Clamp `wait` to
+                    // `failed_pass_pause` so transient DB errors retry in 2s..30s
+                    // instead of stalling for the full 60s backstop.
+                    let backoff = failed_pass_pause(consecutive_failures, rand::random::<f64>());
+                    wait = if wait.is_zero() {
+                        backoff
+                    } else {
+                        wait.min(backoff)
+                    };
                 }
+                wait_for_wake(wait, &mut wake_rx, &cancel, &clock_millis).await;
             }
             Err(e) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
                 let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
-                tokio::time::sleep(pause).await;
+                if sleep_or_cancel(pause, &cancel).await {
+                    break;
+                }
             }
         }
+    }
+
+    if leader.take().is_some() {
+        record_leader_gauge(false);
+        info!("resigned scheduled send release leader lock for shutdown");
     }
 }
 
@@ -379,7 +447,7 @@ pub(crate) struct PassOutcome {
     /// because their community's Send Later flag is currently off.
     earliest_disabled_expiry: Option<i64>,
     /// Whether a transient error left an unclaimed row behind on this pass.
-    had_claim_error: bool,
+    had_unclaimed_error: bool,
 }
 
 pub(crate) async fn run_pass(
@@ -393,11 +461,11 @@ pub(crate) async fn run_pass(
     // ban or channel deletion found at release) publish on the same tick.
     let cancel_before_err = publish_cancellations_pass(state, clock()).await?;
     let release_pass = release_due_pass(state, clock).await?;
-    let mut had_claim_error = cancel_before_err || release_pass.had_claim_error;
+    let mut had_unclaimed_error = cancel_before_err || release_pass.had_unclaimed_error;
     if release_pass.had_work {
         match publish_cancellations_pass(state, clock()).await {
-            Ok(cancel_after_err) => had_claim_error |= cancel_after_err,
-            Err(_) => had_claim_error = true,
+            Ok(cancel_after_err) => had_unclaimed_error |= cancel_after_err,
+            Err(_) => had_unclaimed_error = true,
         }
     }
     if retention {
@@ -409,14 +477,25 @@ pub(crate) async fn run_pass(
     }
     Ok(PassOutcome {
         earliest_disabled_expiry: release_pass.earliest_disabled_expiry,
-        had_claim_error,
+        had_unclaimed_error,
     })
 }
 
 struct ReleasePassResult {
     had_work: bool,
     earliest_disabled_expiry: Option<i64>,
-    had_claim_error: bool,
+    had_unclaimed_error: bool,
+}
+
+/// Outcome of attempting one due schedule release.
+enum ReleaseOutcome {
+    /// Completed (sent, failed, missed, cancelled, or skipped as already ended).
+    Done,
+    /// Deferred with a `claimed_until` lease written to Postgres (e.g. rate
+    /// limit or transient ingest failure). Does not count as an unclaimed error.
+    DeferredClaimed,
+    /// Hit a transient error without setting `claimed_until`; leader backs off.
+    UnclaimedError,
 }
 
 async fn release_due_pass(
@@ -426,7 +505,7 @@ async fn release_due_pass(
     let mut after = None;
     let mut had_work = false;
     let earliest_disabled = AtomicI64::new(i64::MAX);
-    let had_claim_error = AtomicBool::new(false);
+    let had_unclaimed_error = AtomicBool::new(false);
     loop {
         let page = state
             .db
@@ -436,7 +515,7 @@ async fn release_due_pass(
             had_work = true;
         }
         let earliest_ref = &earliest_disabled;
-        let claim_err_ref = &had_claim_error;
+        let unclaimed_err_ref = &had_unclaimed_error;
         futures_util::stream::iter(&page)
             .for_each_concurrent(RELEASE_CONCURRENCY, |due| async move {
                 let now = clock();
@@ -450,10 +529,11 @@ async fn release_due_pass(
                     earliest_ref.fetch_min(expiry, Ordering::Relaxed);
                     return;
                 }
-                if let Err(reason) = release(state, due, now).await {
-                    count("deferred");
-                    claim_err_ref.store(true, Ordering::Relaxed);
-                    warn!(community = %due.community_id, "scheduled send deferred: {reason}");
+                match release_one(state, due, now).await {
+                    ReleaseOutcome::Done | ReleaseOutcome::DeferredClaimed => {}
+                    ReleaseOutcome::UnclaimedError => {
+                        unclaimed_err_ref.store(true, Ordering::Relaxed);
+                    }
                 }
             })
             .await;
@@ -462,7 +542,7 @@ async fn release_due_pass(
             return Ok(ReleasePassResult {
                 had_work,
                 earliest_disabled_expiry: (expiry != i64::MAX).then_some(expiry),
-                had_claim_error: had_claim_error.load(Ordering::Relaxed),
+                had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
             });
         }
         after = page.into_iter().last();
@@ -622,8 +702,53 @@ fn transient_ingest_error(error: &IngestError) -> Option<&str> {
     }
 }
 
-/// Take up one due schedule: send its message, end it unsent, or leave it for
-/// a later pass.
+/// Attempt to release `due` and classify the outcome so rate-limit / claimed
+/// deferrals do not pollute leader backoff while unclaimed DB errors retry
+/// promptly via `failed_pass_pause`.
+async fn release_one(state: &Arc<AppState>, due: &DueSchedule, now: i64) -> ReleaseOutcome {
+    match release(state, due, now).await {
+        Ok(()) => ReleaseOutcome::Done,
+        Err(reason) => {
+            count("deferred");
+            // Only write `claimed_until` on actual deferral (rate limit or
+            // transient failure) rather than adding an extra write tx to every
+            // happy-path release under the single leader.
+            let schedule = PendingSchedule {
+                author: &due.author,
+                schedule_id: &due.schedule_id,
+                generation: due.generation,
+            };
+            let retry_in = (now - due.not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end());
+            let held_until = (now + retry_in).min(due.not_before + RELEASE_WINDOW + 1);
+            let is_rate_limit = reason.starts_with("message rate limit:");
+            match state
+                .db
+                .claim_schedule(due.community_id, &schedule, now, held_until)
+                .await
+            {
+                Ok(_) => {
+                    if is_rate_limit {
+                        debug!(community = %due.community_id, "scheduled send rate-limited; deferred until {held_until}");
+                    } else {
+                        warn!(community = %due.community_id, "scheduled send deferred until {held_until}: {reason}");
+                    }
+                    ReleaseOutcome::DeferredClaimed
+                }
+                Err(claim_err) => {
+                    warn!(
+                        community = %due.community_id,
+                        "scheduled send deferred ({reason}); backoff claim failed: {}",
+                        db_err(claim_err)
+                    );
+                    ReleaseOutcome::UnclaimedError
+                }
+            }
+        }
+    }
+}
+
+/// Take up one due schedule: send its message, end it unsent, or return `Err`
+/// to defer for a later pass.
 pub(super) async fn release(
     state: &Arc<AppState>,
     due: &DueSchedule,
@@ -640,7 +765,7 @@ pub(super) async fn release(
         generation: due.generation,
     };
     // The window closes whether or not the community is enabled; claim first so
-    // multiple pods do not sign duplicate `missed` statuses for the same row.
+    // multiple pods do not sign duplicate `missed` statuses during handoff.
     if now > due.not_before + RELEASE_WINDOW {
         if !state
             .db
@@ -655,21 +780,16 @@ pub(super) async fn release(
     if !is_enabled(state, community) {
         return Ok(());
     }
-    // No hold outlasts the window, so a schedule is missed when it closes.
-    let retry_in = (now - due.not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end());
-    let held_until = (now + retry_in).min(due.not_before + RELEASE_WINDOW + 1);
-    if !state
-        .db
-        .claim_schedule(community, &schedule, now, held_until)
-        .await
-        .map_err(db_err)?
-    {
-        return Ok(());
-    }
 
+    // Partition-pruned lookup on `(community_id, created_at, id)` avoids
+    // probing every historical monthly `events` partition.
     let instruction = state
         .db
-        .get_event_by_id_for_event_write(community, &due.instruction_id)
+        .get_event_by_id_and_created_at_for_event_write(
+            community,
+            &due.instruction_id,
+            due.instruction_created_at,
+        )
         .await
         .map_err(db_err)?
         .ok_or("the instruction is not stored")?;
@@ -680,8 +800,6 @@ pub(super) async fn release(
     else {
         return Err("the stored instruction is not an active one".into());
     };
-    let (message, channel) = open_scheduled_message(&instruction.event, not_before)
-        .map_err(|reason| format!("the instruction does not open: {reason}"))?;
 
     // NIP-SL §Acceptance checks: use the owner stored with the send for
     // release-time ban/timeout checks and inner message `auth` tag checks.
@@ -692,9 +810,17 @@ pub(super) async fn release(
     let due_owner_pk = due_owner
         .as_ref()
         .and_then(|bytes| PublicKey::from_slice(bytes).ok());
-    if verify_scheduled_message_owner(&message, due_owner_pk, None, not_before as u64).is_err() {
-        return end_unsent(state, &tenant, &schedule, Some("rejected"), now).await;
-    }
+    let (message, channel) =
+        match open_and_verify_scheduled_message(instruction.event, not_before, due_owner_pk, None)
+            .await
+        {
+            Ok(opened) => opened,
+            Err(Ok(reason)) if reason.contains("auth") || reason.contains("owner") => {
+                return end_unsent(state, &tenant, &schedule, Some("rejected"), now).await;
+            }
+            Err(Ok(reason)) => return Err(format!("the instruction does not open: {reason}")),
+            Err(Err(internal_err)) => return Err(internal_err),
+        };
     for key in [
         Some(due.author.as_slice()),
         due_owner.as_ref().map(<[u8; 32]>::as_slice),
@@ -746,15 +872,10 @@ pub(super) async fn release(
     }
 
     // The author's message rate limit, as a live session meets it.
+    // `scheduled_send::accept` persists any agent owner in `scheduled_sends.owner`,
+    // so `due_owner.is_some()` avoids querying `users` on every human release.
     let rates = &state.auth.config().rate_limits;
-    let is_agent = due_owner.is_some()
-        || state
-            .db
-            .get_agent_channel_policy(community, &due.author)
-            .await
-            .map_err(db_err)?
-            .is_some_and(|(_, owner)| owner.is_some());
-    let per_minute = if is_agent {
+    let per_minute = if due_owner.is_some() {
         rates.agent_standard_messages_per_min
     } else {
         rates.human_messages_per_min
@@ -770,9 +891,34 @@ pub(super) async fn release(
     .await
     .map_err(|e| format!("message rate limit: {e:?}"))?;
 
+    let due_nip_fi = match (
+        due.issuer.as_deref(),
+        due.iat_secs,
+        due.iat_nanos,
+        due.admitted_at_secs,
+        due.admitted_at_nanos,
+    ) {
+        (
+            Some(issuer),
+            Some(iat_secs),
+            Some(iat_nanos),
+            Some(admitted_at_secs),
+            Some(admitted_at_nanos),
+        ) => Some(DueNipFi {
+            issuer,
+            iat_secs,
+            iat_nanos,
+            admitted_at_secs,
+            admitted_at_nanos,
+            owner: due_owner,
+        }),
+        _ => None,
+    };
+
     let sent = status(state, &schedule, Outcome::Sent(&message.id), now)?;
     let release = Release {
         schedule,
+        due_nip_fi,
         status: &sent,
         now,
     };
@@ -782,6 +928,19 @@ pub(super) async fn release(
             deliver(&tenant, state, &sent).await;
             count("sent");
             Ok(())
+        }
+        Ok(result) if result.message == "disconnected" => {
+            cancel(
+                state,
+                community,
+                CancelTarget::Schedule {
+                    author: &due.author,
+                    schedule_id: &due.schedule_id,
+                },
+                "disconnected",
+                now,
+            )
+            .await
         }
         // A cancel or a replacement landed first.
         Ok(_) => Ok(()),
@@ -951,6 +1110,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn wait_for_wake_handles_pull_forward_immediate_lagged_and_closed() {
         let (tx, mut rx) = broadcast::channel(2);
+        let cancel = CancellationToken::new();
         let origin_ms: i64 = 1_900_000_000_000;
         let started = tokio::time::Instant::now();
         let now_ms = move || origin_ms + started.elapsed().as_millis() as i64;
@@ -964,13 +1124,13 @@ mod tests {
             wake_at: 1_900_000_010,
         })
         .expect("near wake");
-        wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
+        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
         assert_eq!(started.elapsed(), Duration::from_millis(10_050));
 
         // Immediate cancellation wake (0) breaks out immediately.
         let t1 = tokio::time::Instant::now();
         tx.send(ScheduledSendWake { wake_at: 0 }).expect("now wake");
-        wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
+        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
         assert_eq!(t1.elapsed(), Duration::ZERO);
 
         // Lagged broadcast receiver wakes immediately rather than dropping a hint.
@@ -981,14 +1141,20 @@ mod tests {
             .expect("overflow capacity=2");
         }
         let t2 = tokio::time::Instant::now();
-        wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
+        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
         assert_eq!(t2.elapsed(), Duration::ZERO);
 
         // Closed channel waits out the remaining sleep cleanly without spinning.
         drop(tx);
         let t3 = tokio::time::Instant::now();
-        wait_for_wake(Duration::from_secs(5), &mut rx, &now_ms).await;
+        wait_for_wake(Duration::from_secs(5), &mut rx, &cancel, &now_ms).await;
         assert_eq!(t3.elapsed(), Duration::from_secs(5));
+
+        // Shutdown cancellation wakes immediately even with a closed broadcast.
+        cancel.cancel();
+        let t4 = tokio::time::Instant::now();
+        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
+        assert_eq!(t4.elapsed(), Duration::ZERO);
     }
 
     #[test]

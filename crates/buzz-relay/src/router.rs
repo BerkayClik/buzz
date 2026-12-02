@@ -1085,21 +1085,13 @@ async fn nip11_or_ws_handler(
             };
             // Capture the upgrade instant here — after every cheap refusal
             // (early deny-map bounce, shutdown, connection limit) and before
-            // `on_upgrade` and the normative deny-set check in `handlers/auth.rs`
-            // — so the NIP-FI session partition is rooted at the storage clock
-            // instant no later than the deny-set check.
-            // [FI-TRACE-LEASE-BOUND, FI-TRACE-DEFERRED-ACTIONS]
-            let ws_admission_time = if nip_fi_assertion.is_some() {
-                match crate::nip_fi_http::sample_deferred_admission_time(&state).await {
-                    Ok(t) => t,
-                    Err(class) => return http_denial(class).into_response(),
-                }
-            } else {
-                None
-            };
-            let connection_time = ws_admission_time
-                .and_then(|(s, n)| chrono::DateTime::<chrono::Utc>::from_timestamp(s, n as u32))
-                .unwrap_or_else(chrono::Utc::now);
+            // `on_upgrade` and the normative deny-set check in `handlers/auth.rs`.
+            // Recording a local monotonic `Instant` costs ~20 ns and zero DB
+            // queries; if a `kind:30360` arrives on this socket, its write tx
+            // back-projects `admitted_at_mono.elapsed()` onto Postgres
+            // `clock_timestamp()`. [FI-TRACE-LEASE-BOUND, FI-TRACE-DEFERRED-ACTIONS]
+            let connection_time = chrono::Utc::now();
+            let admitted_at_mono = std::time::Instant::now();
             let shadow = shadow_assertion.map(|(a, community)| {
                 crate::nip_fi_shadow_session::ShadowSession::start(
                     &state,
@@ -1121,6 +1113,7 @@ async fn nip11_or_ws_handler(
                         shadow,
                         shadow_line,
                         connection_time,
+                        admitted_at_mono,
                         Some(conn_permit),
                     )
                 })
