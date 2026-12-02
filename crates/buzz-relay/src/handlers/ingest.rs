@@ -2967,10 +2967,10 @@ async fn ingest_event_in_mode(
     enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
 
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
-    // (`IngestMode::ScheduledCheck`) so NIP-SL checks 2–10 and NIP-FI fencing
-    // run in spec order. Both check-only acceptance AND scheduled release
-    // validate read-only here so uploader previews are never consumed before
-    // `scheduled_release::store` actually commits `MarkSentOutcome::Sent`.
+    // (`IngestMode::ScheduledCheck`) so NIP-SL checks 2 to 10 and NIP-FI fencing
+    // run in spec order. Both check-only acceptance and scheduled release
+    // validate read-only here so uploader previews are not consumed before
+    // `scheduled_release::store` commits `MarkSentOutcome::Sent`.
     if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
         // Validated on the opened inner message inside `scheduled_send::accept`.
     } else if matches!(

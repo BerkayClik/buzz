@@ -1177,7 +1177,7 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
 
     // 2. Concurrent accept-vs-disconnect race across distinct keys: either
     //    accept commits first and disconnect cancels it, or disconnect commits
-    //    first and accept returns Disconnected — never a surviving `pending` row.
+    //    first and accept returns Disconnected. A pending row must never survive.
     for _ in 0..8 {
         let racer = Keys::generate();
         let racer_bytes = racer.public_key().to_bytes();

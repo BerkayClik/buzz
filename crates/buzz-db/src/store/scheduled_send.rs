@@ -542,12 +542,12 @@ async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -
 }
 
 /// Global lock order across all transactions (strictly acyclic):
-///   1a. `lock_nip_fi_issuer_capacity(issuer)` — exclusive, taken ONLY by disconnects
+///   1a. `lock_nip_fi_issuer_capacity(issuer)`: exclusive, taken only by disconnects
 ///       (never blocks Send Later accepts for unrelated targets)
-///   1b. `lock_nip_fi_target(issuer, target)` — shared on accept (sorted unique
+///   1b. `lock_nip_fi_target(issuer, target)`: shared on accept (sorted unique
 ///       author/owner keys), exclusive on disconnect
 ///   2. community admission lock via `AdmittedTx` (ascending by community on disconnect)
-///   3. `lock_author_schedules(community, author)` — exclusive on accept and unsent end
+///   3. `lock_author_schedules(community, author)`: exclusive on accept and unsent end
 ///   4. row locks on `scheduled_sends`
 async fn lock_nip_fi_issuer_capacity(conn: &mut sqlx::PgConnection, issuer: &str) -> Result<()> {
     sqlx::query(
@@ -1480,8 +1480,8 @@ impl Db {
     /// returning `(secs, nanos)` with `nanos` in `0..1_000_000_000`.
     ///
     /// NIP-FI §Deferred actions requires reading every admission's time and
-    /// `recorded_at` from one clock — that of the durable storage — so skew
-    /// between relay processes cannot leave an admission unfenced.
+    /// `recorded_at` from the durable storage clock so skew between relay
+    /// processes cannot leave an admission unfenced.
     #[datastore_span(name = "storage_clock_now", system = "postgresql")]
     pub async fn storage_clock_now(&self) -> Result<(i64, i32)> {
         let mut conn =

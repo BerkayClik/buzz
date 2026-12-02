@@ -541,7 +541,7 @@ pub(crate) async fn accept(
     // Check 4: tags and content length.
     let instruction = parse_instruction(event, MAX_CONTENT_LEN).map_err(refused)?;
 
-    // Checks 5–6: what the stored head decides comes before every later check.
+    // Checks 5 and 6: what the stored head decides comes before every later check.
     // The store decides it again inside the locked transaction.
     if let Some(outcome) = InstructionOutcome::decided_by_head(
         head.as_ref(),

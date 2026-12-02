@@ -496,17 +496,17 @@ Relay-owned write APIs provide the supported mutation path for tenant data:
 - **Community fence:** supported serving writers admit each tenant transaction
   through the runtime API, which takes one shared community deletion lock and
   checks active, undeleted state. Deletion lifecycle transitions take the
-  matching exclusive lock. Ordinary serving transactions never span communities;
-  the one deliberate exception is `Db::record_nip_fi_disconnect_and_cancel`,
+  matching exclusive lock. Ordinary serving transactions never span communities.
+  The one deliberate exception is `Db::record_nip_fi_disconnect_and_cancel`,
   which `docs/nips/NIP-FI.md` § *Deferred actions* requires to record an
   issuer disconnect and cancel matching pending scheduled sends across all
-  active communities in one atomic transaction. It acquires a disconnect-only
-  issuer capacity lock and per-`(issuer, target)` exclusive lock, admits each
-  affected community through `AdmittedTx::try_admit` in ascending
-  `community_id` order, and skips missing, tombstoned, or write-fenced
-  (`quiescing`/`fenced`) communities so a community undergoing deletion never
-  blocks revoking a user's live sessions elsewhere; if a fenced community later
-  aborts back to `active`, release re-checks `nip_fi_disconnects` against the
+  active communities in one atomic transaction. It takes a disconnect-only
+  issuer capacity lock and an exclusive per-`(issuer, target)` lock, then admits
+  each affected community through `AdmittedTx::try_admit` in ascending
+  `community_id` order. It skips missing, tombstoned, or write-fenced
+  (`quiescing`/`fenced`) communities so a community undergoing deletion does not
+  block revoking a user's live sessions elsewhere. If a fenced community later
+  aborts back to `active`, release checks `nip_fi_disconnects` again against the
   stored `admitted_at` timestamp and cancels any fenced send instead of
   delivering it.
   The universal per-table write-fence triggers and their functions have been

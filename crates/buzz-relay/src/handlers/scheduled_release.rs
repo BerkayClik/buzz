@@ -7,10 +7,10 @@
 //! processes check the session lock every [`FOLLOWER_POLL_EVERY`] and execute
 //! zero queries against `scheduled_sends`.
 //!
-//! Leadership is purely a coordination optimization — never the correctness
-//! boundary. Every schedule still ends by one conditional update of its row
-//! inside the same transaction as the message insert, so even during a brief
-//! leader handoff overlap no duplicate message can be stored or fanned out.
+//! Leadership only coordinates which process polls. Every schedule still ends
+//! by one conditional update of its row inside the same transaction as the
+//! message insert, so even during a brief leader handoff overlap no duplicate
+//! message can be stored or fanned out.
 
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
