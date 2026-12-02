@@ -4,6 +4,22 @@ use crate::{api::media_access::MediaReadMode, state::AppState};
 use buzz_core::TenantContext;
 use nostr::Event;
 
+/// Extract the community media hashes referenced by `event` when media read
+/// enforcement or shadow recording is active, or an empty vector in `Off` mode.
+pub(crate) fn publication_hashes_for_release(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+) -> Vec<String> {
+    if state.config.media_read_mode == MediaReadMode::Off {
+        return Vec::new();
+    }
+    let base = crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
+    buzz_core::media::publication_hashes(event, &base)
+        .into_iter()
+        .collect()
+}
+
 pub(crate) async fn validate_media_references(
     tenant: &TenantContext,
     state: &AppState,

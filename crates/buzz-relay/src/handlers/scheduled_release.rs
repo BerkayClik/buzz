@@ -36,9 +36,10 @@ use super::ingest::{BanRefusal, ChannelWrite, IngestError};
 pub use super::scheduled_send::relay_can_run_send_later;
 use super::scheduled_send::{
     deliver, is_enabled, open_and_verify_scheduled_message, parse_instruction, status_event, Form,
-    Instruction, Outcome, MAX_CONTENT_LEN, MAX_PENDING, RELEASE_WINDOW, STATUS_RETENTION,
-    TEXT_RETENTION,
+    Instruction, OpenScheduledMessageError, Outcome, MAX_CONTENT_LEN, MAX_PENDING, RELEASE_WINDOW,
+    STATUS_RETENTION, TEXT_RETENTION,
 };
+use crate::api::media_access::MediaReadMode;
 use crate::state::AppState;
 
 /// Deployment-wide PostgreSQL session advisory lock electing the single
@@ -72,6 +73,8 @@ const RELEASE_CONCURRENCY: usize = 8;
 const STATUS_CLAIM_SECS: i64 = 15;
 /// Wall-clock interval between retention sweeps.
 const RETENTION_EVERY: Duration = Duration::from_secs(600);
+/// Retry delay for a failed retention sweep, isolated from release cadence.
+const RETENTION_RETRY_EVERY: Duration = Duration::from_secs(60);
 /// A release that has to wait is tried again after as long as it has already
 /// waited since its time, within these bounds, in seconds.
 const RETRY_SECS: RangeInclusive<i64> = 5..=120;
@@ -163,7 +166,39 @@ pub(crate) async fn store(
     .map_err(internal)?
     {
         MarkSentOutcome::Sent => {
+            let media_mode = state.config.media_read_mode;
+            let pub_hashes =
+                super::media_access::publication_hashes_for_release(tenant, state, message);
+            if media_mode == MediaReadMode::Enforce && !pub_hashes.is_empty() {
+                if let Err(e) =
+                    buzz_db::media::record_media_publications_in_transaction(&mut tx, &pub_hashes)
+                        .await
+                {
+                    metrics::counter!(
+                        "buzz_media_publication_access_total",
+                        "mode" => media_mode.label(),
+                        "reason" => "record_error"
+                    )
+                    .increment(1);
+                    return Err(internal(e));
+                }
+            }
             tx.commit().await.map_err(internal)?;
+            if media_mode == MediaReadMode::Shadow
+                && !pub_hashes.is_empty()
+                && state
+                    .db
+                    .record_media_publications(tenant.community(), pub_hashes)
+                    .await
+                    .is_err()
+            {
+                metrics::counter!(
+                    "buzz_media_publication_access_total",
+                    "mode" => media_mode.label(),
+                    "reason" => "record_error"
+                )
+                .increment(1);
+            }
             Ok(StoreOutcome::Stored(Box::new(stored), inserted, snapshots))
         }
         MarkSentOutcome::AlreadyEnded => Ok(StoreOutcome::AlreadyEnded),
@@ -330,7 +365,8 @@ pub(crate) async fn run_leader_loop(
     let cancel = state.scheduled_release_cancel.clone();
     let mut wake_rx = state.pubsub.subscribe_scheduled_send_wake();
     let mut leader: Option<SessionLeader> = None;
-    let mut last_retention: Option<Instant> = None;
+    let mut wake_sub_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut next_retention: Option<Instant> = None;
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
 
@@ -339,6 +375,9 @@ pub(crate) async fn run_leader_loop(
             if !guard.is_live().await {
                 warn!("scheduled send leader lock session lost; re-electing");
                 leader = None;
+                if let Some(handle) = wake_sub_handle.take() {
+                    handle.abort();
+                }
                 record_leader_gauge(false);
             }
         }
@@ -347,6 +386,10 @@ pub(crate) async fn run_leader_loop(
                 Ok(Some(acquired)) => {
                     info!("acquired scheduled send release leader lock");
                     leader = Some(acquired);
+                    let pubsub_for_wake = Arc::clone(&state.pubsub);
+                    wake_sub_handle = Some(tokio::spawn(async move {
+                        pubsub_for_wake.run_scheduled_send_wake_subscriber().await
+                    }));
                     consecutive_failures = 0;
                     record_leader_gauge(true);
                 }
@@ -381,11 +424,16 @@ pub(crate) async fn run_leader_loop(
         // after this pass begins stays buffered for `wait_for_wake`.
         drain_wakes(&mut wake_rx);
 
-        let retention = last_retention.is_none_or(|t| t.elapsed() >= RETENTION_EVERY);
+        let retention = next_retention.is_none_or(|at| Instant::now() >= at);
         match run_pass(&state, &clock, retention).await {
             Ok(outcome) => {
-                if retention {
-                    last_retention = Some(Instant::now());
+                if let Some(succeeded) = outcome.retention_succeeded {
+                    let delay = if succeeded {
+                        RETENTION_EVERY
+                    } else {
+                        RETENTION_RETRY_EVERY
+                    };
+                    next_retention = Some(Instant::now() + delay);
                 }
                 if cancel.is_cancelled() {
                     break;
@@ -436,6 +484,9 @@ pub(crate) async fn run_leader_loop(
         }
     }
 
+    if let Some(handle) = wake_sub_handle.take() {
+        handle.abort();
+    }
     if leader.take().is_some() {
         record_leader_gauge(false);
         info!("resigned scheduled send release leader lock for shutdown");
@@ -448,6 +499,9 @@ pub(crate) struct PassOutcome {
     earliest_disabled_expiry: Option<i64>,
     /// Whether a transient error left an unclaimed row behind on this pass.
     had_unclaimed_error: bool,
+    /// `Some(true)` if retention ran and succeeded, `Some(false)` if it failed
+    /// (isolated from release backoff), or `None` if retention did not run.
+    retention_succeeded: Option<bool>,
 }
 
 pub(crate) async fn run_pass(
@@ -460,24 +514,42 @@ pub(crate) async fn run_pass(
     // releases ran, sweep once more so newly discovered cancellations (e.g.
     // ban or channel deletion found at release) publish on the same tick.
     let cancel_before_err = publish_cancellations_pass(state, clock()).await?;
-    let release_pass = release_due_pass(state, clock).await?;
+    let release_pass = if state.scheduled_release_cancel.is_cancelled() {
+        ReleasePassResult {
+            had_work: false,
+            earliest_disabled_expiry: None,
+            had_unclaimed_error: false,
+        }
+    } else {
+        release_due_pass(state, clock).await?
+    };
     let mut had_unclaimed_error = cancel_before_err || release_pass.had_unclaimed_error;
-    if release_pass.had_work {
+    if release_pass.had_work && !state.scheduled_release_cancel.is_cancelled() {
         match publish_cancellations_pass(state, clock()).await {
             Ok(cancel_after_err) => had_unclaimed_error |= cancel_after_err,
             Err(_) => had_unclaimed_error = true,
         }
     }
-    if retention {
+    let retention_succeeded = if retention && !state.scheduled_release_cancel.is_cancelled() {
         let now = clock();
-        state
+        match state
             .db
             .expire_schedules(now - TEXT_RETENTION, now - STATUS_RETENTION)
-            .await?;
-    }
+            .await
+        {
+            Ok(_) => Some(true),
+            Err(e) => {
+                warn!("scheduled send retention sweep failed (isolated from release cadence): {e}");
+                Some(false)
+            }
+        }
+    } else {
+        None
+    };
     Ok(PassOutcome {
         earliest_disabled_expiry: release_pass.earliest_disabled_expiry,
         had_unclaimed_error,
+        retention_succeeded,
     })
 }
 
@@ -507,6 +579,14 @@ async fn release_due_pass(
     let earliest_disabled = AtomicI64::new(i64::MAX);
     let had_unclaimed_error = AtomicBool::new(false);
     loop {
+        if state.scheduled_release_cancel.is_cancelled() {
+            let expiry = earliest_disabled.load(Ordering::Relaxed);
+            return Ok(ReleasePassResult {
+                had_work,
+                earliest_disabled_expiry: (expiry != i64::MAX).then_some(expiry),
+                had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
+            });
+        }
         let page = state
             .db
             .due_schedules(clock(), after.as_ref(), PAGE)
@@ -518,6 +598,9 @@ async fn release_due_pass(
         let unclaimed_err_ref = &had_unclaimed_error;
         futures_util::stream::iter(&page)
             .for_each_concurrent(RELEASE_CONCURRENCY, |due| async move {
+                if state.scheduled_release_cancel.is_cancelled() {
+                    return;
+                }
                 let now = clock();
                 if now <= due.not_before.saturating_add(RELEASE_WINDOW)
                     && !is_enabled(state, due.community_id)
@@ -550,9 +633,10 @@ async fn release_due_pass(
 }
 
 /// Store the status of each schedule the relay cancelled, up to one page.
-/// Returns whether any claim attempt hit a database error.
+/// Uses direct single-tx CAS under the single leader and writes `claimed_until`
+/// only on failure/deferral. Returns whether any backoff claim failed.
 async fn publish_cancellations_pass(state: &Arc<AppState>, now: i64) -> Result<bool, DbError> {
-    if state.config.relay_private_key.is_none() {
+    if state.config.relay_private_key.is_none() || state.scheduled_release_cancel.is_cancelled() {
         return Ok(false);
     }
     let rows = state.db.schedules_awaiting_status(now, PAGE).await?;
@@ -560,7 +644,46 @@ async fn publish_cancellations_pass(state: &Arc<AppState>, now: i64) -> Result<b
     let claim_err_ref = &had_claim_error;
     futures_util::stream::iter(rows)
         .for_each_concurrent(RELEASE_CONCURRENCY, |cancelled| async move {
-            match state
+            if state.scheduled_release_cancel.is_cancelled() {
+                return;
+            }
+            let schedule = PendingSchedule {
+                author: &cancelled.author,
+                schedule_id: &cancelled.schedule_id,
+                generation: cancelled.generation,
+            };
+            // NIP-SL §Status: status `created_at` must never be earlier than
+            // the end of the send (`ended_at`), even under cross-pod / DB skew.
+            let signed_at = now.max(cancelled.ended_at);
+            let defer_err = match status(
+                state,
+                &schedule,
+                Outcome::Cancelled(&cancelled.reason),
+                signed_at,
+            ) {
+                Ok(status) => match state
+                    .db
+                    .store_cancellation_status(
+                        cancelled.community_id,
+                        schedule.author,
+                        schedule.schedule_id,
+                        &status,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        let tenant =
+                            TenantContext::resolved(cancelled.community_id, cancelled.host.clone());
+                        deliver(&tenant, state, &status).await;
+                        count("cancelled");
+                        return;
+                    }
+                    Ok(false) => return,
+                    Err(error) => db_err(error),
+                },
+                Err(reason) => reason,
+            };
+            if let Err(claim_err) = state
                 .db
                 .claim_cancellation_status(
                     cancelled.community_id,
@@ -571,55 +694,17 @@ async fn publish_cancellations_pass(state: &Arc<AppState>, now: i64) -> Result<b
                 )
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(error) => {
-                    claim_err_ref.store(true, Ordering::Relaxed);
-                    warn!(
-                        community = %cancelled.community_id,
-                        "schedule status claim deferred: {}",
-                        db_err(error)
-                    );
-                    return;
-                }
-            }
-            let schedule = PendingSchedule {
-                author: &cancelled.author,
-                schedule_id: &cancelled.schedule_id,
-                generation: cancelled.generation,
-            };
-            let status = match status(state, &schedule, Outcome::Cancelled(&cancelled.reason), now)
-            {
-                Ok(status) => status,
-                Err(reason) => {
-                    warn!(community = %cancelled.community_id, "schedule status deferred: {reason}");
-                    return;
-                }
-            };
-            match state
-                .db
-                .store_cancellation_status(
-                    cancelled.community_id,
-                    schedule.author,
-                    schedule.schedule_id,
-                    &status,
-                )
-                .await
-            {
-                Ok(true) => {
-                    let tenant =
-                        TenantContext::resolved(cancelled.community_id, cancelled.host.clone());
-                    deliver(&tenant, state, &status).await;
-                    count("cancelled");
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    warn!(
-                        community = %cancelled.community_id,
-                        "schedule status deferred: {}",
-                        db_err(error)
-                    );
-                }
+                claim_err_ref.store(true, Ordering::Relaxed);
+                warn!(
+                    community = %cancelled.community_id,
+                    "schedule status deferred ({defer_err}); backoff claim failed: {}",
+                    db_err(claim_err)
+                );
+            } else {
+                warn!(
+                    community = %cancelled.community_id,
+                    "schedule status deferred: {defer_err}"
+                );
             }
         })
         .await;
@@ -720,7 +805,7 @@ async fn release_one(state: &Arc<AppState>, due: &DueSchedule, now: i64) -> Rele
             };
             let retry_in = (now - due.not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end());
             let held_until = (now + retry_in).min(due.not_before + RELEASE_WINDOW + 1);
-            let is_rate_limit = reason.starts_with("message rate limit:");
+            let is_rate_limit = reason.starts_with("message rate limit exceeded:");
             match state
                 .db
                 .claim_schedule(due.community_id, &schedule, now, held_until)
@@ -764,17 +849,10 @@ pub(super) async fn release(
         schedule_id: &due.schedule_id,
         generation: due.generation,
     };
-    // The window closes whether or not the community is enabled; claim first so
-    // multiple pods do not sign duplicate `missed` statuses during handoff.
+    // The window closes whether or not the community is enabled; `end_unsent`
+    // is a conditional CAS (`state = 'pending' AND generation = $4`), so no
+    // pre-claim write is needed on the happy path (`release_one` claims on error).
     if now > due.not_before + RELEASE_WINDOW {
-        if !state
-            .db
-            .claim_schedule(community, &schedule, now, now + STATUS_CLAIM_SECS)
-            .await
-            .map_err(db_err)?
-        {
-            return Ok(());
-        }
         return end_unsent(state, &tenant, &schedule, None, now).await;
     }
     if !is_enabled(state, community) {
@@ -815,12 +893,15 @@ pub(super) async fn release(
             .await
         {
             Ok(opened) => opened,
-            Err(Ok(reason)) if reason.contains("auth") || reason.contains("owner") => {
+            Err(OpenScheduledMessageError::OwnerAuth(_)) => {
                 return end_unsent(state, &tenant, &schedule, Some("rejected"), now).await;
             }
-            Err(Ok(reason)) => return Err(format!("the instruction does not open: {reason}")),
-            Err(Err(internal_err)) => return Err(internal_err),
+            Err(OpenScheduledMessageError::Invalid(reason)) => {
+                return Err(format!("the instruction does not open: {reason}"));
+            }
+            Err(OpenScheduledMessageError::Internal(internal_err)) => return Err(internal_err),
         };
+    let now_dt = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
     for key in [
         Some(due.author.as_slice()),
         due_owner.as_ref().map(<[u8; 32]>::as_slice),
@@ -835,10 +916,7 @@ pub(super) async fn release(
         if restriction.banned {
             return cancel(state, community, CancelTarget::Pubkey(key), "banned", now).await;
         }
-        if restriction
-            .muted_until
-            .is_some_and(|until| until > chrono::Utc::now())
-        {
+        if restriction.muted_until.is_some_and(|until| until > now_dt) {
             return end_unsent(state, &tenant, &schedule, Some("restricted"), now).await;
         }
     }
@@ -889,7 +967,12 @@ pub(super) async fn release(
         per_minute,
     )
     .await
-    .map_err(|e| format!("message rate limit: {e:?}"))?;
+    .map_err(|e| match e {
+        crate::admission::AdmissionError::Exceeded { reset_in_secs } => {
+            format!("message rate limit exceeded: retry in {reset_in_secs}s")
+        }
+        crate::admission::AdmissionError::Unavailable => "rate limiter unavailable".to_string(),
+    })?;
 
     let due_nip_fi = match (
         due.issuer.as_deref(),
@@ -936,6 +1019,7 @@ pub(super) async fn release(
                 CancelTarget::Schedule {
                     author: &due.author,
                     schedule_id: &due.schedule_id,
+                    generation: due.generation,
                 },
                 "disconnected",
                 now,
@@ -959,6 +1043,11 @@ pub(super) async fn release(
                 now,
             )
             .await
+        }
+        Err(IngestError::AuthFailed(ref msg))
+            if msg.starts_with("restricted: you are timed out") =>
+        {
+            end_unsent(state, &tenant, &schedule, Some("restricted"), now).await
         }
         Err(_) => match refusal(state, &tenant, &message, channel).await? {
             Refusal::ChannelDeleted => {

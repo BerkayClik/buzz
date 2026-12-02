@@ -36,12 +36,13 @@ pub struct ScheduleHead {
 /// [`Db::store_schedule_instruction`].
 #[derive(Clone, Copy, Debug)]
 pub enum NipFiAdmissionTime {
-    /// Local monotonic elapsed duration since the admission instant (captured
-    /// no later than the deny-set check). Back-projected onto Postgres
-    /// `clock_timestamp()` inside the write transaction with a bounded
-    /// proportional drift margin so WS upgrades and non-`30360` HTTP events
-    /// execute zero DB clock queries.
-    Elapsed(std::time::Duration),
+    /// Local monotonic instant captured no later than the deny-set check.
+    /// Elapsed duration is measured right after Postgres `clock_timestamp()`
+    /// returns inside the write transaction (after pool/lock waits) and
+    /// back-projected with a proportional 500 ppm drift margin + 10 ms floor so
+    /// WS upgrades and non-`30360` HTTP events execute zero DB clock queries
+    /// while lock waits never bias `T0` late.
+    Monotonic(std::time::Instant),
     /// Explicit `(secs, nanos)` storage-clock timestamp (for deterministic
     /// boundary tests).
     Exact(i64, i32),
@@ -100,15 +101,19 @@ pub struct DueNipFi<'a> {
     pub owner: Option<[u8; 32]>,
 }
 
-/// Maximum proportional drift margin added when back-projecting a local
-/// monotonic elapsed duration onto Postgres `clock_timestamp()` (500 ppm NTP
-/// slew ceiling capped at 2 s).
-const MAX_DRIFT_MARGIN_NANOS: u128 = 2_000_000_000;
 /// Small fixed floor (10 ms) added to the back-projection drift margin.
 const BASE_DRIFT_MARGIN_NANOS: u128 = 10_000_000;
-/// Extra retention seconds added to `nip_fi_disconnects.retain_until_secs` so
-/// kept records always outlive any back-projected admission time.
+/// Extra retention seconds added to `nip_fi_disconnects.retain_until_secs` on top
+/// of `ceil(max_connection_lifetime / 2000)` so kept records always outlive any
+/// back-projected admission time.
 const DRIFT_RETENTION_CUSHION_SECS: i64 = 5;
+/// Upper bound of the NIP-SL release window (15 minutes) added to `not_before`
+/// when extending disconnect record retention past skipped write-fenced sends.
+const SKIPPED_RELEASE_WINDOW_SECS: i64 = 15 * 60;
+/// Maximum rows deleted per `DELETE ... USING UNNEST` statement so Postgres
+/// keeps runtime partition pruning on `events` instead of switching to a
+/// cross-partition hash join.
+const DELETE_EVENTS_BATCH_CHUNK: usize = 50;
 /// Maximum rows expired per short transaction in [`expire_in_transaction`].
 const EXPIRE_BATCH_LIMIT: i64 = 500;
 /// Maximum retention batches drained per community on a single sweep pass.
@@ -116,13 +121,13 @@ const MAX_EXPIRE_BATCHES_PER_PASS: usize = 20;
 
 /// Reconstruct a session or request's storage-clock admission instant from
 /// Postgres `storage_now` and the local monotonic `elapsed` duration since
-/// admission, biased conservatively early by `min(ceil(elapsed * 500 ppm), 2s) + 10ms`.
+/// admission, biased conservatively early by `ceil(elapsed * 500 ppm) + 10ms`.
 pub fn reconstruct_admission_time(
     storage_now: (i64, i32),
     elapsed: std::time::Duration,
 ) -> (i64, i32) {
     let elapsed_ns = elapsed.as_nanos();
-    let slew_ns = elapsed_ns.div_ceil(2_000).min(MAX_DRIFT_MARGIN_NANOS);
+    let slew_ns = elapsed_ns.div_ceil(2_000);
     let total_back_ns = elapsed_ns
         .saturating_add(slew_ns)
         .saturating_add(BASE_DRIFT_MARGIN_NANOS);
@@ -298,6 +303,9 @@ pub struct UnpublishedCancellation {
     pub generation: i64,
     /// Why the relay cancelled it.
     pub reason: String,
+    /// Unix timestamp (seconds) when the send was cancelled; status `created_at`
+    /// must be `>= ended_at` (NIP-SL §Status).
+    pub ended_at: i64,
 }
 
 /// One pending generation of one schedule, as a release addresses it.
@@ -354,8 +362,9 @@ async fn delete_schedule_event(
 }
 
 /// Set-based batch deletion of stored schedule events by `(community_id,
-/// created_at, id, kind)` so monthly partition pruning fires and cancellations
-/// / retention do not issue N+1 sequential `DELETE` round trips.
+/// created_at, id, kind)` chunked to [`DELETE_EVENTS_BATCH_CHUNK`] rows so
+/// Postgres keeps runtime monthly partition pruning (nested loop) instead of
+/// switching to a cross-partition hash join on large batches.
 async fn delete_schedule_events_batch(
     tx: &mut AdmittedTx,
     kind: u32,
@@ -365,18 +374,23 @@ async fn delete_schedule_events_batch(
     if ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "DELETE FROM events e \
-         USING UNNEST($2::bytea[], $3::timestamptz[]) AS d(id, created_at) \
-         WHERE e.community_id = $1 AND e.created_at = d.created_at \
-           AND e.id = d.id AND e.kind = $4",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(ids)
-    .bind(created_ats)
-    .bind(kind as i32)
-    .execute(tx.conn())
-    .await?;
+    for (id_chunk, ts_chunk) in ids
+        .chunks(DELETE_EVENTS_BATCH_CHUNK)
+        .zip(created_ats.chunks(DELETE_EVENTS_BATCH_CHUNK))
+    {
+        sqlx::query(
+            "DELETE FROM events e \
+             USING UNNEST($2::bytea[], $3::timestamptz[]) AS d(id, created_at) \
+             WHERE e.community_id = $1 AND e.created_at = d.created_at \
+               AND e.id = d.id AND e.kind = $4",
+        )
+        .bind(tx.community().as_uuid())
+        .bind(id_chunk)
+        .bind(ts_chunk)
+        .bind(kind as i32)
+        .execute(tx.conn())
+        .await?;
+    }
     if kind == KIND_SCHEDULE_STATUS {
         sqlx::query("DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)")
             .bind(tx.community().as_uuid())
@@ -603,8 +617,12 @@ async fn write_instruction(
     let (issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos) =
         if let Some(fi) = instruction.nip_fi {
             let (admitted_secs, admitted_nanos) = match fi.admission {
-                NipFiAdmissionTime::Elapsed(elapsed) => {
+                NipFiAdmissionTime::Monotonic(admitted_at_mono) => {
                     let storage_now = storage_clock_now_on(tx.conn()).await?;
+                    // Sample `.elapsed()` right AFTER `clock_timestamp()` returns
+                    // (after pool and lock waits) so any wait biases `T0` slightly
+                    // early (fail-closed) and never late.
+                    let elapsed = admitted_at_mono.elapsed();
                     reconstruct_admission_time(storage_now, elapsed)
                 }
                 NipFiAdmissionTime::Exact(secs, nanos) => (secs, nanos),
@@ -806,18 +824,26 @@ pub enum CancelTarget<'a> {
     },
     /// Every pending schedule in the community (operator rollback withdrawal).
     All,
-    /// One specific pending schedule (for release-time NIP-FI disconnect recheck).
+    /// One specific pending generation of a schedule (for release-time NIP-FI
+    /// disconnect recheck).
     Schedule {
         /// Author key.
         author: &'a [u8],
         /// Schedule address.
         schedule_id: &'a str,
+        /// Pending generation that was found fenced; prevents cancelling a newer
+        /// post-disconnect replacement generation.
+        generation: i64,
     },
 }
 
 /// Cancel the pending schedules `target` selects, in the caller's transaction,
 /// and erase their instructions. Returns how many were cancelled. Their
 /// statuses are stored later ([`Db::schedules_awaiting_status`]).
+///
+/// Bulk targets acquire row locks in deterministic `(author, schedule_id)` PK
+/// order so overlapping cancellations (e.g., channel deletion racing a ban or
+/// NIP-FI disconnect) cannot deadlock with `40P01`.
 ///
 /// Call it in the transaction that records the ban, disconnect, or channel
 /// deletion, so that the cancellation and its cause are one change.
@@ -831,11 +857,19 @@ pub async fn cancel_schedules_in_transaction(
     let cancelled = match target {
         CancelTarget::Pubkey(pubkey) => {
             sqlx::query(
-                "UPDATE scheduled_sends \
-             SET state = 'cancelled', reason = $3, channel_id = NULL, \
-                 claimed_until = NULL, ended_at = $4, instruction_stored = false \
-             WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
-             RETURNING instruction_id, instruction_created_at",
+                "WITH locked AS ( \
+                     SELECT community_id, author, schedule_id FROM scheduled_sends \
+                     WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
+                     ORDER BY author, schedule_id FOR UPDATE \
+                 ) \
+                 UPDATE scheduled_sends s \
+                 SET state = 'cancelled', reason = $3, channel_id = NULL, \
+                     claimed_until = NULL, ended_at = $4, instruction_stored = false \
+                 FROM locked \
+                 WHERE s.community_id = locked.community_id \
+                   AND s.author = locked.author \
+                   AND s.schedule_id = locked.schedule_id \
+                 RETURNING s.instruction_id, s.instruction_created_at",
             )
             .bind(community)
             .bind(pubkey)
@@ -846,11 +880,19 @@ pub async fn cancel_schedules_in_transaction(
         }
         CancelTarget::Channel(channel_id) => {
             sqlx::query(
-                "UPDATE scheduled_sends \
-             SET state = 'cancelled', reason = $3, channel_id = NULL, \
-                 claimed_until = NULL, ended_at = $4, instruction_stored = false \
-             WHERE community_id = $1 AND state = 'pending' AND channel_id = $2 \
-             RETURNING instruction_id, instruction_created_at",
+                "WITH locked AS ( \
+                     SELECT community_id, author, schedule_id FROM scheduled_sends \
+                     WHERE community_id = $1 AND state = 'pending' AND channel_id = $2 \
+                     ORDER BY author, schedule_id FOR UPDATE \
+                 ) \
+                 UPDATE scheduled_sends s \
+                 SET state = 'cancelled', reason = $3, channel_id = NULL, \
+                     claimed_until = NULL, ended_at = $4, instruction_stored = false \
+                 FROM locked \
+                 WHERE s.community_id = locked.community_id \
+                   AND s.author = locked.author \
+                   AND s.schedule_id = locked.schedule_id \
+                 RETURNING s.instruction_id, s.instruction_created_at",
             )
             .bind(community)
             .bind(channel_id)
@@ -865,13 +907,21 @@ pub async fn cancel_schedules_in_transaction(
             revoke_through,
         } => {
             sqlx::query(
-                "UPDATE scheduled_sends \
-             SET state = 'cancelled', reason = $5, channel_id = NULL, \
-                 claimed_until = NULL, ended_at = $6, instruction_stored = false \
-             WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
-               AND (author = $3 OR owner = $3) \
-               AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0)) \
-             RETURNING instruction_id, instruction_created_at",
+                "WITH locked AS ( \
+                     SELECT community_id, author, schedule_id FROM scheduled_sends \
+                     WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
+                       AND (author = $3 OR owner = $3) \
+                       AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0)) \
+                     ORDER BY author, schedule_id FOR UPDATE \
+                 ) \
+                 UPDATE scheduled_sends s \
+                 SET state = 'cancelled', reason = $5, channel_id = NULL, \
+                     claimed_until = NULL, ended_at = $6, instruction_stored = false \
+                 FROM locked \
+                 WHERE s.community_id = locked.community_id \
+                   AND s.author = locked.author \
+                   AND s.schedule_id = locked.schedule_id \
+                 RETURNING s.instruction_id, s.instruction_created_at",
             )
             .bind(community)
             .bind(issuer)
@@ -884,11 +934,19 @@ pub async fn cancel_schedules_in_transaction(
         }
         CancelTarget::All => {
             sqlx::query(
-                "UPDATE scheduled_sends \
-             SET state = 'cancelled', reason = $2, channel_id = NULL, \
-                 claimed_until = NULL, ended_at = $3, instruction_stored = false \
-             WHERE community_id = $1 AND state = 'pending' \
-             RETURNING instruction_id, instruction_created_at",
+                "WITH locked AS ( \
+                     SELECT community_id, author, schedule_id FROM scheduled_sends \
+                     WHERE community_id = $1 AND state = 'pending' \
+                     ORDER BY author, schedule_id FOR UPDATE \
+                 ) \
+                 UPDATE scheduled_sends s \
+                 SET state = 'cancelled', reason = $2, channel_id = NULL, \
+                     claimed_until = NULL, ended_at = $3, instruction_stored = false \
+                 FROM locked \
+                 WHERE s.community_id = locked.community_id \
+                   AND s.author = locked.author \
+                   AND s.schedule_id = locked.schedule_id \
+                 RETURNING s.instruction_id, s.instruction_created_at",
             )
             .bind(community)
             .bind(reason)
@@ -899,17 +957,20 @@ pub async fn cancel_schedules_in_transaction(
         CancelTarget::Schedule {
             author,
             schedule_id,
+            generation,
         } => {
             sqlx::query(
                 "UPDATE scheduled_sends \
-             SET state = 'cancelled', reason = $4, channel_id = NULL, \
-                 claimed_until = NULL, ended_at = $5, instruction_stored = false \
-             WHERE community_id = $1 AND author = $2 AND schedule_id = $3 AND state = 'pending' \
+             SET state = 'cancelled', reason = $5, channel_id = NULL, \
+                 claimed_until = NULL, ended_at = $6, instruction_stored = false \
+             WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
+               AND state = 'pending' AND generation = $4 \
              RETURNING instruction_id, instruction_created_at",
             )
             .bind(community)
             .bind(author)
             .bind(schedule_id)
+            .bind(generation)
             .bind(reason)
             .bind(now)
             .fetch_all(tx.conn())
@@ -1279,7 +1340,8 @@ impl Db {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
         let rows = sqlx::query(
-            "SELECT s.community_id, c.host, s.author, s.schedule_id, s.generation, s.reason \
+            "SELECT s.community_id, c.host, s.author, s.schedule_id, s.generation, s.reason, \
+                    s.ended_at \
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
              WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                AND s.state = 'cancelled' AND s.status_id IS NULL \
@@ -1301,6 +1363,7 @@ impl Db {
                     reason: row
                         .try_get::<Option<String>, _>("reason")?
                         .unwrap_or_default(),
+                    ended_at: row.try_get::<Option<i64>, _>("ended_at")?.unwrap_or(0),
                 })
             })
             .collect()
@@ -1310,27 +1373,32 @@ impl Db {
     /// become actionable, or `None` when no active community has future pending
     /// sends, overdue claimed retries, or unpublished cancellations.
     ///
-    /// Uses `idx_scheduled_sends_work (state, status_id, not_before)` for
-    /// single-seek future lookup (`ORDER BY s.not_before ASC LIMIT 1`) rather
-    /// than scanning all pending rows. Overdue unclaimed pending rows
-    /// (`not_before <= now` with no active claim) are deliberately excluded:
-    /// the release leader calls this immediately after `release_due`, so any
-    /// row still unclaimed belongs to a community whose Send Later flag is off
-    /// and is bounded by the leader's backstop sleep instead of hot-spinning.
+    /// Uses `idx_scheduled_sends_awaiting_status`, `idx_scheduled_sends_pending_due`,
+    /// and `idx_scheduled_sends_pending_claimed` for pure `O(log N)` `LIMIT 1`
+    /// index seeks rather than sorting or scanning backlogs. Overdue unclaimed
+    /// pending rows (`not_before <= now` with no active claim) are deliberately
+    /// excluded: the release leader calls this immediately after `release_due`,
+    /// so any row still unclaimed belongs to a community whose Send Later flag
+    /// is off and is bounded by the leader's backstop sleep instead of hot-spinning.
     #[datastore_span(name = "next_schedule_wake_at", system = "postgresql")]
     pub async fn next_schedule_wake_at(&self, now: i64) -> Result<Option<i64>> {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
         let next: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(wake_at) FROM ( \
-                (SELECT CASE \
-                    WHEN s.claimed_until IS NULL OR s.claimed_until <= $1 THEN $1 \
-                    ELSE s.claimed_until \
-                 END AS wake_at \
+                (SELECT $1::bigint AS wake_at \
                  FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
                  WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                    AND s.state = 'cancelled' AND s.status_id IS NULL \
-                 ORDER BY 1 ASC LIMIT 1) \
+                   AND (s.claimed_until IS NULL OR s.claimed_until <= $1) \
+                 LIMIT 1) \
+                UNION ALL \
+                (SELECT s.claimed_until AS wake_at \
+                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
+                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
+                   AND s.state = 'cancelled' AND s.status_id IS NULL \
+                   AND s.claimed_until > $1 \
+                 ORDER BY s.claimed_until ASC LIMIT 1) \
                 UNION ALL \
                 (SELECT s.not_before AS wake_at \
                  FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
@@ -1339,12 +1407,14 @@ impl Db {
                    AND s.not_before > $1 \
                  ORDER BY s.not_before ASC LIMIT 1) \
                 UNION ALL \
-                (SELECT MIN(s.claimed_until) AS wake_at \
+                (SELECT s.claimed_until AS wake_at \
                  FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
                  WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                    AND s.state = 'pending' \
+                   AND s.claimed_until IS NOT NULL \
+                   AND s.claimed_until > $1 \
                    AND s.not_before <= $1 \
-                   AND s.claimed_until > $1) \
+                 ORDER BY s.claimed_until ASC LIMIT 1) \
              ) AS candidates",
         )
         .bind(now)
@@ -1479,12 +1549,96 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        // Retain until `max(recorded_at, until) + L + drift_cushion` so records
-        // always outlive monotonic back-projected admission times.
-        let retain_until_secs = recorded_at_secs
-            .max(until_secs)
-            .saturating_add(max_connection_lifetime_secs.max(0))
+        // Cancel every pending deferred action across all active communities
+        // whose admission this record fences, admitting each affected community
+        // in sorted order inside the same transaction. Run before writing
+        // `nip_fi_disconnects` so any reversibly write-fenced community we skip
+        // raises `retain_until_secs` past the latest skipped send's release
+        // window (and an `AtCapacity` rollback cleanly undoes every cancel).
+        let communities: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT community_id FROM scheduled_sends \
+             WHERE state = 'pending' AND issuer = $1 \
+               AND (author = $2 OR owner = $2) \
+               AND ($3::bigint IS NULL OR (iat_secs, iat_nanos) <= ($3, 0)) \
+             ORDER BY community_id ASC",
+        )
+        .bind(issuer)
+        .bind(target_pubkey.as_slice())
+        .bind(revoke_through)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let deletion_store = crate::store::deletion::DeletionStore::new(self.pool.clone());
+        let mut total_cancelled = 0u64;
+        let mut max_skipped_not_before: Option<i64> = None;
+        for community_uuid in communities {
+            let community = CommunityId::from_uuid(community_uuid);
+            let mut admitted = match AdmittedTx::try_admit(tx, &deletion_store, community).await? {
+                crate::runtime::AdmitAttempt::Admitted(admitted) => admitted,
+                crate::runtime::AdmitAttempt::MissingOrTombstoned(returned_tx) => {
+                    // Tombstoned/missing communities never return to `active`.
+                    tx = returned_tx;
+                    continue;
+                }
+                crate::runtime::AdmitAttempt::Fenced(mut returned_tx, _) => {
+                    // A write-fenced community undergoing deletion cannot
+                    // release sends while fenced and must NOT block revoking a
+                    // user's live sessions everywhere else. If it later aborts
+                    // deletion back to `active`, release re-checks
+                    // `nip_fi_disconnects`; extend `retain_until_secs` past the
+                    // latest skipped send's release window so pruning cannot
+                    // drop this record before release sees it.
+                    let skipped_max: Option<i64> = sqlx::query_scalar(
+                        "SELECT MAX(not_before) FROM scheduled_sends \
+                         WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
+                           AND (author = $3 OR owner = $3) \
+                           AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0))",
+                    )
+                    .bind(community_uuid)
+                    .bind(issuer)
+                    .bind(target_pubkey.as_slice())
+                    .bind(revoke_through)
+                    .fetch_one(&mut *returned_tx)
+                    .await?;
+                    if let Some(nb) = skipped_max {
+                        max_skipped_not_before =
+                            Some(max_skipped_not_before.map_or(nb, |cur| cur.max(nb)));
+                    }
+                    tx = returned_tx;
+                    continue;
+                }
+            };
+            let cancelled = cancel_schedules_in_transaction(
+                &mut admitted,
+                CancelTarget::NipFiDisconnect {
+                    issuer,
+                    target: target_pubkey,
+                    revoke_through,
+                },
+                "disconnected",
+                recorded_at_secs,
+            )
+            .await?;
+            total_cancelled += cancelled;
+            tx = admitted.into_transaction();
+        }
+
+        // Retain until `max(recorded_at, until) + L + ceil(L * 500 ppm) + cushion`,
+        // extended past `max_skipped_not_before + RELEASE_WINDOW + cushion` when
+        // any write-fenced community held matching pending sends.
+        let max_lifetime = max_connection_lifetime_secs.max(0);
+        let drift_cushion = ((max_lifetime as u64).div_ceil(2_000) as i64)
             .saturating_add(DRIFT_RETENTION_CUSHION_SECS);
+        let mut retain_until_secs = recorded_at_secs
+            .max(until_secs)
+            .saturating_add(max_lifetime)
+            .saturating_add(drift_cushion);
+        if let Some(max_nb) = max_skipped_not_before {
+            let skipped_retain = max_nb
+                .saturating_add(SKIPPED_RELEASE_WINDOW_SECS)
+                .saturating_add(DRIFT_RETENTION_CUSHION_SECS);
+            retain_until_secs = retain_until_secs.max(skipped_retain);
+        }
 
         // Check whether an existing kept record for `(issuer, target_pubkey)`
         // already fences every admission this new record fences and stays
@@ -1566,56 +1720,6 @@ impl Db {
             .bind(retain_until_secs)
             .execute(&mut *tx)
             .await?;
-        }
-
-        // Cancel every pending deferred action across all communities whose
-        // admission this record fences, admitting each affected community in
-        // sorted order inside the same transaction.
-        let communities: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT community_id FROM scheduled_sends \
-             WHERE state = 'pending' AND issuer = $1 \
-               AND (author = $2 OR owner = $2) \
-               AND ($3::bigint IS NULL OR (iat_secs, iat_nanos) <= ($3, 0)) \
-             ORDER BY community_id ASC",
-        )
-        .bind(issuer)
-        .bind(target_pubkey.as_slice())
-        .bind(revoke_through)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let deletion_store = crate::store::deletion::DeletionStore::new(self.pool.clone());
-        let mut total_cancelled = 0u64;
-        for community_uuid in communities {
-            let community = CommunityId::from_uuid(community_uuid);
-            let mut admitted = match AdmittedTx::try_admit(tx, &deletion_store, community).await? {
-                crate::runtime::AdmitAttempt::Admitted(admitted) => admitted,
-                crate::runtime::AdmitAttempt::MissingOrTombstoned(returned_tx)
-                | crate::runtime::AdmitAttempt::Fenced(returned_tx, _) => {
-                    // Tombstoned/missing communities never return to `active`,
-                    // and a write-fenced community undergoing deletion cannot
-                    // release sends while fenced and must NOT block revoking a
-                    // user's live sessions everywhere else. If a fenced
-                    // community later aborts deletion back to `active`,
-                    // `mark_schedule_sent_in_transaction` re-checks the durable
-                    // `nip_fi_disconnects` record and cancels fenced sends.
-                    tx = returned_tx;
-                    continue;
-                }
-            };
-            let cancelled = cancel_schedules_in_transaction(
-                &mut admitted,
-                CancelTarget::NipFiDisconnect {
-                    issuer,
-                    target: target_pubkey,
-                    revoke_through,
-                },
-                "disconnected",
-                recorded_at_secs,
-            )
-            .await?;
-            total_cancelled += cancelled;
-            tx = admitted.into_transaction();
         }
 
         tx.commit().await?;
@@ -1777,10 +1881,10 @@ mod tests {
             reconstruct_admission_time(now, Duration::from_secs(3600)),
             (1_899_996_398, 690_000_000)
         );
-        // Very long elapsed -> proportional slew caps at 2 s + 10 ms = 2.01 s.
+        // 24 hours elapsed -> 86400 s + 43.2 s (500 ppm, uncapped) + 10 ms = 86443.21 s early.
         assert_eq!(
-            reconstruct_admission_time(now, Duration::from_secs(100_000)),
-            (1_899_899_998, 490_000_000)
+            reconstruct_admission_time(now, Duration::from_secs(86_400)),
+            (1_899_913_557, 290_000_000)
         );
     }
 }

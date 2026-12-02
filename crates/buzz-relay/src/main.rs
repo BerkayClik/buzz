@@ -1368,20 +1368,19 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // NIP-SL: release due schedules and publish cancellation statuses only when
     // this process meets Send Later's process-level prerequisites (configured
-    // NIP-11 self key and NIP-FI deferred actions when NIP-FI evaluates).
-    if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
-        let pubsub_for_scheduled_wake = Arc::clone(&state.pubsub);
-        tokio::spawn(async move {
-            pubsub_for_scheduled_wake
-                .run_scheduled_send_wake_subscriber()
-                .await
-        });
-        tokio::spawn(buzz_relay::handlers::scheduled_release::run(Arc::clone(
-            &state,
-        )));
-    } else {
-        info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
-    }
+    // NIP-11 self key and NIP-FI deferred actions when NIP-FI evaluates). The
+    // Redis wake subscriber is spawned inside `scheduled_release::run` only
+    // while holding `SessionLeader`, so standby pods open zero extra Redis
+    // connections.
+    let scheduled_release_worker =
+        if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
+            Some(tokio::spawn(buzz_relay::handlers::scheduled_release::run(
+                Arc::clone(&state),
+            )))
+        } else {
+            info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
+            None
+        };
 
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
@@ -1608,12 +1607,24 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     )
     .await?;
     state.push_cancel.cancel();
+    state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;
     if let Some((matcher, delivery)) = push_workers {
         for result in [matcher.await, delivery.await] {
             if let Err(error) = result {
                 tracing::warn!(%error, "push worker failed during shutdown");
+            }
+        }
+    }
+    if let Some(handle) = scheduled_release_worker {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "scheduled release worker failed during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("scheduled release worker timed out during shutdown");
             }
         }
     }

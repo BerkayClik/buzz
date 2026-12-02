@@ -835,6 +835,7 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
         .header("x-auth-tag", r#"["auth","not-a-valid-owner","","bad-sig"]"#)
         .body(Body::from(body_bytes))
         .expect("http req");
+    let router2 = router.clone();
     let http_resp = router.oneshot(http_req).await.expect("oneshot");
     assert_eq!(
         http_resp.status(),
@@ -849,6 +850,67 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
         resp_json["accepted"], true,
         "POST /events response must accept: {resp_json}"
     );
+
+    // 4. HTTP `POST /events` for a NIP-FI deferred action fenced by a durable
+    //    disconnect record MUST return exact `403`, `text/plain`, body
+    //    `"authorization denied\n"` (NIP-FI.md), not `400` JSON.
+    let (rec_secs, rec_nanos) = b.f.state.db.storage_clock_now().await.expect("clock");
+    sqlx::query(
+        "INSERT INTO nip_fi_disconnects \
+         (issuer, target_pubkey, revoke_through, recorded_at_secs, recorded_at_nanos, \
+          until_secs, until_nanos, retain_until_secs) \
+         VALUES ($1, $2, NULL, $3, $4, $5, 0, $6)",
+    )
+    .bind(&issuer)
+    .bind(http_author.public_key().to_bytes().as_slice())
+    .bind(rec_secs)
+    .bind(rec_nanos)
+    .bind(rec_secs + 300)
+    .bind(rec_secs + 3600)
+    .execute(b.f.state.db.pool())
+    .await
+    .expect("seed durable disconnect record");
+
+    let http_instr2 = signed(
+        &http_author,
+        KIND_SCHEDULE_INSTRUCTION,
+        now,
+        &[
+            &["d", &new_address()],
+            &["not_before", &due.to_string()],
+            &["generation", "1"],
+        ],
+        &serde_json::to_string(&http_msg).expect("json"),
+    );
+    let body_bytes2 = serde_json::to_vec(&http_instr2).expect("body2");
+    let nip98_2 = crate::nip98::nip98_header(&http_author, &http_url, &body_bytes2).expect("nip98");
+    let http_req2 = Request::builder()
+        .method("POST")
+        .uri("/events")
+        .header("host", &host)
+        .header("content-type", "application/json")
+        .header("authorization", nip98_2)
+        .header("nostr-federated-identity", format!("Bearer {http_token}"))
+        .body(Body::from(body_bytes2))
+        .expect("http req2");
+    let http_resp2 = router2.oneshot(http_req2).await.expect("oneshot2");
+    assert_eq!(
+        http_resp2.status(),
+        StatusCode::FORBIDDEN,
+        "fenced NIP-FI deferred action over HTTP must return 403, not 400"
+    );
+    assert!(
+        http_resp2
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/plain")),
+        "403 denial must be text/plain"
+    );
+    let resp_bytes2 = axum::body::to_bytes(http_resp2.into_body(), 1024)
+        .await
+        .expect("resp bytes2");
+    assert_eq!(&resp_bytes2[..], b"authorization denied\n");
 
     server.abort();
 }

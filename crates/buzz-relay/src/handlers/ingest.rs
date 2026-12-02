@@ -517,6 +517,10 @@ pub enum IngestError {
         /// The error every non-NIP-FI response is built from.
         legacy: Box<IngestError>,
     },
+    /// A NIP-FI deferred-action fence refusal (`NIP-FI.md` §Deferred actions):
+    /// HTTP returns `403 text/plain` (`authorization denied\n`), while WS
+    /// returns `OK false` with the carried `"restricted: authorization denied"` text.
+    NipFiDenied(String),
 }
 
 /// Datastore spans record only the variant: every payload is response text
@@ -529,6 +533,7 @@ impl buzz_db::error::DatastoreSpanError for IngestError {
             Self::AuthFailed(_) => "ingest_auth_failed",
             Self::Internal(_) => "ingest_internal",
             Self::Ban { .. } => "ingest_ban",
+            Self::NipFiDenied(_) => "ingest_nip_fi_denied",
         }
     }
 }
@@ -559,11 +564,13 @@ impl IngestError {
     }
 
     /// The error every pre-existing transport mapping sees: a ban refusal
-    /// becomes its legacy error, everything else is unchanged. Never returns
-    /// [`Self::Ban`], because [`Self::ban`] never nests one.
+    /// becomes its legacy error, a NIP-FI deferred-action denial becomes
+    /// `AuthFailed` for WS `OK`, and everything else is unchanged. Never
+    /// returns [`Self::Ban`] or [`Self::NipFiDenied`].
     pub(crate) fn into_legacy(self) -> Self {
         match self {
             Self::Ban { legacy, .. } => *legacy,
+            Self::NipFiDenied(msg) => Self::AuthFailed(msg),
             other => other,
         }
     }
@@ -2956,11 +2963,15 @@ async fn ingest_event_in_mode(
 
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
     // (`IngestMode::ScheduledCheck`) so NIP-SL checks 2–10 and NIP-FI fencing
-    // run in spec order. Check-only acceptance validates read-only so it does
-    // not consume uploader previews; live sends and releases record normally.
+    // run in spec order. Both check-only acceptance AND scheduled release
+    // validate read-only here so uploader previews are never consumed before
+    // `scheduled_release::store` actually commits `MarkSentOutcome::Sent`.
     if kind_u32 == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION {
         // Validated on the opened inner message inside `scheduled_send::accept`.
-    } else if matches!(mode, IngestMode::ScheduledCheck) {
+    } else if matches!(
+        mode,
+        IngestMode::ScheduledCheck | IngestMode::ScheduledRelease(_)
+    ) {
         super::media_access::check_media_references_readonly(tenant, state, &event).await?;
     } else {
         super::media_access::validate_media_references(tenant, state, &event).await?;

@@ -40,8 +40,10 @@ CREATE TABLE scheduled_sends (
 );
 CREATE INDEX idx_scheduled_sends_pending_due
     ON scheduled_sends (not_before, community_id, author, schedule_id) WHERE state = 'pending';
+CREATE INDEX idx_scheduled_sends_pending_claimed
+    ON scheduled_sends (claimed_until) WHERE state = 'pending' AND claimed_until IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_awaiting_status
-    ON scheduled_sends (not_before) WHERE state = 'cancelled' AND status_id IS NULL;
+    ON scheduled_sends (claimed_until, not_before) WHERE state = 'cancelled' AND status_id IS NULL;
 CREATE INDEX idx_scheduled_sends_author_pending
     ON scheduled_sends (community_id, author) WHERE state = 'pending';
 CREATE INDEX idx_scheduled_sends_author_ended_text

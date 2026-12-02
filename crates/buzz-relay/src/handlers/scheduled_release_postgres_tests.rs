@@ -367,10 +367,32 @@ async fn a_schedule_that_cannot_be_sent_ends_with_its_reason() {
         .expect("delete the channel without cancelling");
     let gone = deleted_by_command.to_string();
     publish(&b.f, &b.author, 9008, "", &[&["h", &gone]]).await;
-    pass(state, b.now).await;
+    // Publish with a slightly lagging pod clock (`b.now - 5`) and verify the
+    // signed `kind:30361` status still satisfies `created_at >= ended_at`.
+    let cancelled_ended_at: i64 = sqlx::query_scalar(
+        "SELECT ended_at FROM scheduled_sends WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(&addresses[at_deletion])
+    .fetch_one(state.db.pool())
+    .await
+    .expect("ended_at");
+    pass(state, b.now - 5).await;
     assert_eq!(
         ended(at_deletion).await,
         reason("cancelled:channel_deleted")
+    );
+    let status_created_at: i64 = sqlx::query_scalar(
+        "SELECT status_created_at FROM scheduled_sends WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(&addresses[at_deletion])
+    .fetch_one(state.db.pool())
+    .await
+    .expect("status_created_at");
+    assert!(
+        status_created_at >= cancelled_ended_at,
+        "NIP-SL §Status requires status created_at ({status_created_at}) >= ended_at ({cancelled_ended_at})"
     );
     for index in in_deleted {
         assert_eq!(ended(index).await, None);

@@ -268,6 +268,19 @@ pub(crate) fn open_scheduled_message(
     Ok((message, channel))
 }
 
+/// Typed failure returned by [`open_and_verify_scheduled_message`] so callers
+/// distinguish permanent owner/auth violations from malformed payloads and
+/// task-join errors without matching error strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpenScheduledMessageError {
+    /// Inner JSON, signature, kind, timestamp, or `h`-tag validation failed.
+    Invalid(String),
+    /// NIP-OA owner credential or inner `auth`-tag validation failed.
+    OwnerAuth(&'static str),
+    /// `spawn_blocking` task panicked or was cancelled.
+    Internal(String),
+}
+
 /// Run CPU-bound inner JSON parsing, inner Schnorr verification, and NIP-OA
 /// owner verification on Tokio's blocking pool so 384 KiB payloads do not
 /// starve async WS heartbeats.
@@ -276,20 +289,23 @@ pub(crate) async fn open_and_verify_scheduled_message(
     not_before: i64,
     stored_owner: Option<PublicKey>,
     admitted_nip_oa_auth_tag: Option<String>,
-) -> Result<(Event, uuid::Uuid), Result<String, String>> {
+) -> Result<(Event, uuid::Uuid), OpenScheduledMessageError> {
     tokio::task::spawn_blocking(move || {
-        let (message, channel) = open_scheduled_message(&instruction, not_before).map_err(Ok)?;
+        let (message, channel) = open_scheduled_message(&instruction, not_before)
+            .map_err(OpenScheduledMessageError::Invalid)?;
         verify_scheduled_message_owner(
             &message,
             stored_owner,
             admitted_nip_oa_auth_tag.as_deref(),
             not_before as u64,
         )
-        .map_err(|reason| Ok(format!("invalid: message: {reason}")))?;
+        .map_err(OpenScheduledMessageError::OwnerAuth)?;
         Ok((message, channel))
     })
     .await
-    .map_err(|e| Err(format!("error: verification task failed: {e}")))?
+    .map_err(|e| {
+        OpenScheduledMessageError::Internal(format!("error: verification task failed: {e}"))
+    })?
 }
 
 /// Enforce NIP-SL §Acceptance checks owner-credential time bounds (evaluated
@@ -405,16 +421,18 @@ fn refused(message: &str) -> IngestError {
 /// Whether an instruction was newly stored (`true`) or already was the head of
 /// its address (`false`), or the `OK` message that refuses it.
 fn accepted(outcome: InstructionOutcome) -> Result<bool, IngestError> {
-    Err(refused(match outcome {
-        InstructionOutcome::Stored => return Ok(true),
-        InstructionOutcome::Duplicate => return Ok(false),
-        InstructionOutcome::Ended => "invalid: send ended",
-        InstructionOutcome::StaleGeneration => "invalid: stale generation",
-        InstructionOutcome::StaleReplacement => "invalid: stale replacement",
-        InstructionOutcome::NoSuchSchedule => "invalid: no such send",
-        InstructionOutcome::QuotaExceeded => "restricted: send later quota exceeded",
-        InstructionOutcome::Disconnected => "restricted: authorization denied",
-    }))
+    match outcome {
+        InstructionOutcome::Stored => Ok(true),
+        InstructionOutcome::Duplicate => Ok(false),
+        InstructionOutcome::Ended => Err(refused("invalid: send ended")),
+        InstructionOutcome::StaleGeneration => Err(refused("invalid: stale generation")),
+        InstructionOutcome::StaleReplacement => Err(refused("invalid: stale replacement")),
+        InstructionOutcome::NoSuchSchedule => Err(refused("invalid: no such send")),
+        InstructionOutcome::QuotaExceeded => Err(refused("restricted: send later quota exceeded")),
+        InstructionOutcome::Disconnected => Err(IngestError::NipFiDenied(
+            "restricted: authorization denied".into(),
+        )),
+    }
 }
 
 /// A check that refuses a live send of the scheduled message refuses the
@@ -452,7 +470,9 @@ fn scheduled_message_refusal(error: IngestError) -> IngestError {
             Ok(msg) => IngestError::AuthFailed(msg),
             Err(msg) => IngestError::Internal(msg),
         },
-        error @ (IngestError::Internal(_) | IngestError::Ban { .. }) => error,
+        error @ (IngestError::Internal(_)
+        | IngestError::Ban { .. }
+        | IngestError::NipFiDenied(_)) => error,
     }
 }
 
@@ -574,8 +594,13 @@ pub(crate) async fn accept(
             )
             .await
             .map_err(|err| match err {
-                Ok(reason) => IngestError::Rejected(reason),
-                Err(internal_err) => IngestError::Internal(internal_err),
+                OpenScheduledMessageError::Invalid(reason) => IngestError::Rejected(reason),
+                OpenScheduledMessageError::OwnerAuth(reason) => {
+                    IngestError::Rejected(format!("invalid: message: {reason}"))
+                }
+                OpenScheduledMessageError::Internal(internal_err) => {
+                    IngestError::Internal(internal_err)
+                }
             })?;
             super::ingest::check_scheduled_message(state, tracer, tenant, message, auth.clone())
                 .await
@@ -600,9 +625,7 @@ pub(crate) async fn accept(
                 issuer: fi.issuer.as_str(),
                 iat_secs: fi.iat_secs,
                 iat_nanos: fi.iat_nanos,
-                admission: buzz_db::scheduled_send::NipFiAdmissionTime::Elapsed(
-                    admitted_at_mono.elapsed(),
-                ),
+                admission: buzz_db::scheduled_send::NipFiAdmissionTime::Monotonic(admitted_at_mono),
                 admission_owner: fi.owner.or(stored_owner),
             })
         }

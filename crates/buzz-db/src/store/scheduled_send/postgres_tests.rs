@@ -1059,6 +1059,31 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     );
     assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "pending");
 
+    // The disconnect record's retention must extend past the skipped fenced
+    // send's release window (`T + 900`), NOT expire after `L = 3600s`. Simulate
+    // a later disconnect pruning records expired at `now + 7200`: the record
+    // must survive so the aborted community cannot later deliver `s_fenced`.
+    let retain_until: i64 = sqlx::query_scalar(
+        "SELECT MAX(retain_until_secs) FROM nip_fi_disconnects WHERE issuer = $1 AND target_pubkey = $2",
+    )
+    .bind(&issuer)
+    .bind(author_bytes.as_slice())
+    .fetch_one(f.db.pool())
+    .await
+    .expect("retain_until_secs");
+    assert!(
+        retain_until >= T + 900,
+        "disconnect record covering skipped fenced send must be retained past T + release_window ({} < {})",
+        retain_until,
+        T + 900
+    );
+    sqlx::query("DELETE FROM nip_fi_disconnects WHERE issuer = $1 AND retain_until_secs <= $2")
+        .bind(&issuer)
+        .bind(now.0 + 7200)
+        .execute(f.db.pool())
+        .await
+        .expect("simulate later issuer disconnect prune");
+
     // Abort deletion back to `active`: `due_schedules` now sees `s_fenced` with
     // its stored NIP-FI `admitted_at`, and `mark_schedule_sent_in_transaction`
     // MUST refuse with `Disconnected` instead of sending it.
@@ -1098,15 +1123,20 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     drop(tx);
 
     // Kick-then-reconnect positive control: a fresh session admitted via
-    // monotonic back-projection (`Elapsed(5ms)`) AFTER `recorded_at` is NOT
-    // falsely fenced by the past-`until` disconnect and sends cleanly.
+    // monotonic back-projection (`Monotonic(Instant::now() - 5ms)`) AFTER
+    // `recorded_at` is NOT falsely fenced by the past-`until` disconnect
+    // and sends cleanly.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let s_fresh = schedule_id();
     let fresh_fi = Some(NipFiAdmissionContext {
         issuer: &issuer,
         iat_secs: now.0 + 1,
         iat_nanos: 0,
-        admission: NipFiAdmissionTime::Elapsed(std::time::Duration::from_millis(5)),
+        admission: NipFiAdmissionTime::Monotonic(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(5))
+                .unwrap_or_else(std::time::Instant::now),
+        ),
         admission_owner: None,
     });
     let (_, fresh_outcome) =
@@ -1116,6 +1146,49 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         InstructionOutcome::Stored,
         "fresh reconnect after past-until disconnect must not be blocked by drift margin"
     );
+
+    // Generation-scoped disconnect cancel: if the author replaces `s_fenced`
+    // with generation 2 on a fresh post-disconnect session before the release
+    // worker executes its follow-up cancel for generation 1, `CancelTarget::Schedule`
+    // MUST NOT cancel generation 2.
+    let gen2_event = signed(
+        &author,
+        KIND_SCHEDULE_INSTRUCTION,
+        T - 90,
+        &[["d", &s_fenced], ["generation", "2"]],
+    );
+    let gen2_ins = ScheduleInstruction {
+        event: &gen2_event,
+        schedule_id: &s_fenced,
+        generation: 2,
+        active: Some(ACTIVE),
+        nip_fi: fresh_fi,
+        max_pending: 100,
+    };
+    assert_eq!(
+        f.db.store_schedule_instruction(fenced, &gen2_ins, T)
+            .await
+            .expect("store gen 2"),
+        InstructionOutcome::Stored
+    );
+    let cancelled_stale =
+        f.db.cancel_schedules(
+            fenced,
+            CancelTarget::Schedule {
+                author: &author_bytes,
+                schedule_id: &s_fenced,
+                generation: 1,
+            },
+            "disconnected",
+            T,
+        )
+        .await
+        .expect("cancel stale gen 1");
+    assert_eq!(
+        cancelled_stale, 0,
+        "stale generation-1 disconnect cancel must not cancel generation 2"
+    );
+    assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "pending");
 }
 
 /// Falsifying regression test for `lock_nip_fi_target`:
@@ -1278,6 +1351,77 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
             }
             other => panic!("unexpected race accept outcome: {other:?}"),
         }
+    }
+
+    // 3. Monotonic back-projection under lock contention: a session admitted
+    //    BEFORE a past-`until` disconnect whose accept blocks on the exclusive
+    //    target lock for >100 ms must sample `.elapsed()` AFTER the lock wait
+    //    (at `storage_clock_now_on`) so lock wait never biases `T0` late past
+    //    `recorded_at`.
+    {
+        let delayed_author = Keys::generate();
+        let delayed_bytes = delayed_author.public_key().to_bytes();
+        let delayed_issuer = format!("https://issuer-wait-{}.example", Uuid::new_v4().simple());
+        let admitted_mono = std::time::Instant::now();
+        let now_before = f.db.storage_clock_now().await.expect("clock");
+
+        // Hold the exclusive target lock for 120 ms, commit a past-`until`
+        // disconnect midway, and start `store_schedule_instruction` while
+        // blocked so the accept waits well over the 10 ms base floor.
+        let mut blocker = f.db.pool().begin().await.expect("blocker tx");
+        lock_nip_fi_target(&mut blocker, &delayed_issuer, &delayed_bytes, true)
+            .await
+            .expect("exclusive target lock");
+
+        let sched = schedule_id();
+        let db_accept = f.db.clone();
+        let comm = f.community;
+        let iss_accept = delayed_issuer.clone();
+        let author_clone = delayed_author.clone();
+        let mut accept_fut = Box::pin(async move {
+            let fi = Some(NipFiAdmissionContext {
+                issuer: &iss_accept,
+                iat_secs: now_before.0 - 10,
+                iat_nanos: 0,
+                admission: NipFiAdmissionTime::Monotonic(admitted_mono),
+                admission_owner: None,
+            });
+            store_gen1(&db_accept, comm, &author_clone, &sched, ACTIVE, fi, T).await
+        });
+
+        // Confirm accept is blocked on the lock for 120 ms, then record the
+        // past-`until` disconnect right inside `blocker` (after `admitted_mono`)
+        // and release the lock.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(120), &mut accept_fut)
+                .await
+                .is_err(),
+            "accept must wait behind exclusive target lock"
+        );
+        let (rec_secs, rec_nanos) = storage_clock_now_on(&mut blocker).await.expect("rec clock");
+        sqlx::query(
+            "INSERT INTO nip_fi_disconnects \
+             (issuer, target_pubkey, revoke_through, recorded_at_secs, recorded_at_nanos, \
+              until_secs, until_nanos, retain_until_secs) \
+             VALUES ($1, $2, NULL, $3, $4, $5, 0, $6)",
+        )
+        .bind(&delayed_issuer)
+        .bind(delayed_bytes.as_slice())
+        .bind(rec_secs)
+        .bind(rec_nanos)
+        .bind(now_before.0 - 1)
+        .bind(rec_secs + 3600)
+        .execute(&mut *blocker)
+        .await
+        .expect("insert disconnect");
+        blocker.commit().await.expect("release exclusive lock");
+
+        let (_, delayed_outcome) = accept_fut.await;
+        assert_eq!(
+            delayed_outcome,
+            InstructionOutcome::Disconnected,
+            "lock-delayed monotonic accept admitted before disconnect must still be fenced"
+        );
     }
 }
 

@@ -554,14 +554,16 @@ record **fences** an admission when all of these hold:
   no later than it checks the deny set, or record a local monotonic instant no
   later than the deny-set check and reconstruct the admission's storage-clock
   time inside the deferred-action write transaction as
-  `storage_now - elapsed - drift_margin(elapsed)` using a conservative bounded
-  drift margin biased early (with a matching retention cushion added to
-  `max(recorded_at, until) + L`).  The connection's lifetime is counted from
-  the admission instant.  A pending action was stored before `recorded_at`, so
-  this holds for it without a separate admission-time check unless it was
-  skipped while its community was write-fenced (in which case the relay MUST
-  re-check the disconnect record against the stored admission time before
-  executing the action).
+  `storage_now - elapsed - drift_margin(elapsed)` — sampling `elapsed` at the
+  `storage_now` read (after pool and lock waits) with a conservative
+  proportional drift margin biased early (and a matching retention cushion
+  added to `max(recorded_at, until) + L`).  The connection's lifetime is
+  counted from the admission instant.  A pending action was stored before
+  `recorded_at`, so this holds for it without a separate admission-time check
+  unless it was skipped while its community was write-fenced (in which case the
+  relay MUST retain the disconnect record past the skipped action's release
+  window and re-check it against the stored admission time before executing the
+  action).
 
 When a command passes step 7 of `VerifyCommandJwt`, the relay MUST commit one
 atomic change to that storage before it closes a connection or answers `200`.

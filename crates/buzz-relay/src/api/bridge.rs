@@ -1610,6 +1610,14 @@ async fn submit_event_authed(
                 response: crate::nip_fi_core::http_denial(class),
             };
         }
+        Err(IngestError::NipFiDenied(_)) => {
+            crate::handlers::ingest::reject_with_transport("http", "auth");
+            return SubmitOutcome::Err {
+                response: crate::nip_fi_core::http_denial(
+                    buzz_auth::DenialClass::AuthorizationDenied,
+                ),
+            };
+        }
         other => other.map_err(IngestError::into_legacy),
     };
 
@@ -1658,10 +1666,10 @@ async fn submit_event_authed(
                 response: e.into_response(),
             }
         }
-        // `into_legacy` never returns `Ban`; it would fail closed here.
-        Err(IngestError::Ban { .. }) => {
+        // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+        Err(IngestError::Ban { .. } | IngestError::NipFiDenied(_)) => {
             crate::handlers::ingest::reject_with_transport("http", "error");
-            let e = internal_error("ban refusal reached the legacy mapping");
+            let e = internal_error("ban/nip-fi refusal reached the legacy mapping");
             SubmitOutcome::Err {
                 response: e.into_response(),
             }
