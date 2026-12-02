@@ -1810,21 +1810,6 @@ impl Db {
         .bind(text_cutoff)
         .fetch_all(&mut *conn)
         .await?;
-        // Also prune a bounded batch of expired `nip_fi_disconnects` rows on
-        // the same connection so quiet or removed issuers do not retain expired
-        // records indefinitely.
-        let (storage_now_secs, _) = storage_clock_now_on(&mut conn).await?;
-        sqlx::query(
-            "DELETE FROM nip_fi_disconnects \
-             WHERE id IN ( \
-                 SELECT id FROM nip_fi_disconnects \
-                 WHERE retain_until_secs <= $1 LIMIT $2 \
-             )",
-        )
-        .bind(storage_now_secs)
-        .bind(EXPIRE_BATCH_LIMIT)
-        .execute(&mut *conn)
-        .await?;
         drop(conn);
         let mut total = 0u64;
         for community_uuid in communities {

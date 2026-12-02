@@ -485,35 +485,6 @@ async fn retention_erases_the_text_then_the_status_and_reopens_the_address() {
     );
     f.open(&author, &failed, ACTIVE).await;
     assert_eq!(f.state(&author, &later).await, "pending");
-
-    // Background retention also prunes expired `nip_fi_disconnects` rows for
-    // quiet/retired issuers.
-    let quiet_iss = format!("https://quiet-{}.example", Uuid::new_v4().simple());
-    let quiet_pk = Keys::generate().public_key().to_bytes();
-    sqlx::query(
-        "INSERT INTO nip_fi_disconnects \
-         (issuer, target_pubkey, revoke_through, recorded_at_secs, recorded_at_nanos, \
-          until_secs, until_nanos, retain_until_secs) \
-         VALUES ($1, $2, NULL, 100, 0, 100, 0, 100)",
-    )
-    .bind(&quiet_iss)
-    .bind(quiet_pk.as_slice())
-    .execute(f.db.pool())
-    .await
-    .expect("seed expired disconnect");
-    f.db.expire_schedules(T + 300, T + 300)
-        .await
-        .expect("background prune");
-    let remaining_disc: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
-            .bind(&quiet_iss)
-            .fetch_one(f.db.pool())
-            .await
-            .expect("count disconnects");
-    assert_eq!(
-        remaining_disc, 0,
-        "expire_schedules must prune expired disconnect records"
-    );
 }
 
 /// NIP-FI §Deferred actions: a disconnect command atomically writes its record
