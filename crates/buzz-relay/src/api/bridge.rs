@@ -12041,6 +12041,7 @@ pub(crate) mod postgres_tests {
                         signed_at: None,
                         token_owner: None,
                         slot: AccessSlot::default(),
+                        deferred_nip_fi: None,
                     };
                     query_member_events(&state, &tenant, &body, &caller)
                         .await
