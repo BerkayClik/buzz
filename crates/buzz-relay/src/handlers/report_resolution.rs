@@ -774,9 +774,9 @@ async fn run_atomic_mutation(
             let target = ctx
                 .target_pubkey
                 .ok_or_else(|| anyhow::anyhow!("ban requires target_pubkey"))?;
-            let (committed, cancelled_schedules) = state
+            let committed = state
                 .db
-                .execute_ban_with_marker_counting_cancelled(
+                .execute_ban_with_marker(
                     action_id,
                     lease_token,
                     ctx.community_id,
@@ -786,8 +786,8 @@ async fn run_atomic_mutation(
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("ban failed: {e}"))?;
-            if committed && cancelled_schedules > 0 {
-                state.notify_scheduled_send_wake(0);
+            if committed {
+                state.notify_scheduled_send_wake();
             }
             Ok(committed)
         }

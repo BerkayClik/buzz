@@ -897,6 +897,30 @@ pub enum CancelTarget<'a> {
     },
 }
 
+macro_rules! bulk_cancel_sql {
+    ($predicate:expr, $reason_param:literal, $now_param:literal) => {
+        concat!(
+            "WITH locked AS ( \
+                 SELECT community_id, author, schedule_id FROM scheduled_sends \
+                 WHERE community_id = $1 AND state = 'pending'",
+            $predicate,
+            " ORDER BY author, schedule_id FOR UPDATE \
+             ) \
+             UPDATE scheduled_sends s \
+             SET state = 'cancelled', reason = ",
+            $reason_param,
+            ", channel_id = NULL, claimed_until = NULL, ended_at = ",
+            $now_param,
+            ", instruction_stored = false \
+             FROM locked \
+             WHERE s.community_id = locked.community_id \
+               AND s.author = locked.author \
+               AND s.schedule_id = locked.schedule_id \
+             RETURNING s.instruction_id, s.instruction_created_at"
+        )
+    };
+}
+
 /// Cancel the pending schedules `target` selects, in the caller's transaction,
 /// and erase their instructions. Returns how many were cancelled. Their
 /// statuses are stored later ([`Db::schedules_awaiting_status`]).
@@ -916,21 +940,11 @@ pub async fn cancel_schedules_in_transaction(
     let community = *tx.community().as_uuid();
     let cancelled = match target {
         CancelTarget::Pubkey(pubkey) => {
-            sqlx::query(
-                "WITH locked AS ( \
-                     SELECT community_id, author, schedule_id FROM scheduled_sends \
-                     WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
-                     ORDER BY author, schedule_id FOR UPDATE \
-                 ) \
-                 UPDATE scheduled_sends s \
-                 SET state = 'cancelled', reason = $3, channel_id = NULL, \
-                     claimed_until = NULL, ended_at = $4, instruction_stored = false \
-                 FROM locked \
-                 WHERE s.community_id = locked.community_id \
-                   AND s.author = locked.author \
-                   AND s.schedule_id = locked.schedule_id \
-                 RETURNING s.instruction_id, s.instruction_created_at",
-            )
+            sqlx::query(bulk_cancel_sql!(
+                " AND (author = $2 OR owner = $2)",
+                "$3",
+                "$4"
+            ))
             .bind(community)
             .bind(pubkey)
             .bind(reason)
@@ -939,50 +953,25 @@ pub async fn cancel_schedules_in_transaction(
             .await?
         }
         CancelTarget::Channel(channel_id) => {
-            sqlx::query(
-                "WITH locked AS ( \
-                     SELECT community_id, author, schedule_id FROM scheduled_sends \
-                     WHERE community_id = $1 AND state = 'pending' AND channel_id = $2 \
-                     ORDER BY author, schedule_id FOR UPDATE \
-                 ) \
-                 UPDATE scheduled_sends s \
-                 SET state = 'cancelled', reason = $3, channel_id = NULL, \
-                     claimed_until = NULL, ended_at = $4, instruction_stored = false \
-                 FROM locked \
-                 WHERE s.community_id = locked.community_id \
-                   AND s.author = locked.author \
-                   AND s.schedule_id = locked.schedule_id \
-                 RETURNING s.instruction_id, s.instruction_created_at",
-            )
-            .bind(community)
-            .bind(channel_id)
-            .bind(reason)
-            .bind(now)
-            .fetch_all(tx.conn())
-            .await?
+            sqlx::query(bulk_cancel_sql!(" AND channel_id = $2", "$3", "$4"))
+                .bind(community)
+                .bind(channel_id)
+                .bind(reason)
+                .bind(now)
+                .fetch_all(tx.conn())
+                .await?
         }
         CancelTarget::NipFiDisconnect {
             issuer,
             target,
             revoke_through,
         } => {
-            sqlx::query(
-                "WITH locked AS ( \
-                     SELECT community_id, author, schedule_id FROM scheduled_sends \
-                     WHERE community_id = $1 AND state = 'pending' AND issuer = $2 \
-                       AND (author = $3 OR owner = $3) \
-                       AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0)) \
-                     ORDER BY author, schedule_id FOR UPDATE \
-                 ) \
-                 UPDATE scheduled_sends s \
-                 SET state = 'cancelled', reason = $5, channel_id = NULL, \
-                     claimed_until = NULL, ended_at = $6, instruction_stored = false \
-                 FROM locked \
-                 WHERE s.community_id = locked.community_id \
-                   AND s.author = locked.author \
-                   AND s.schedule_id = locked.schedule_id \
-                 RETURNING s.instruction_id, s.instruction_created_at",
-            )
+            sqlx::query(bulk_cancel_sql!(
+                " AND issuer = $2 AND (author = $3 OR owner = $3) \
+                  AND ($4::bigint IS NULL OR (iat_secs, iat_nanos) <= ($4, 0))",
+                "$5",
+                "$6"
+            ))
             .bind(community)
             .bind(issuer)
             .bind(target.as_slice())
@@ -993,26 +982,12 @@ pub async fn cancel_schedules_in_transaction(
             .await?
         }
         CancelTarget::All => {
-            sqlx::query(
-                "WITH locked AS ( \
-                     SELECT community_id, author, schedule_id FROM scheduled_sends \
-                     WHERE community_id = $1 AND state = 'pending' \
-                     ORDER BY author, schedule_id FOR UPDATE \
-                 ) \
-                 UPDATE scheduled_sends s \
-                 SET state = 'cancelled', reason = $2, channel_id = NULL, \
-                     claimed_until = NULL, ended_at = $3, instruction_stored = false \
-                 FROM locked \
-                 WHERE s.community_id = locked.community_id \
-                   AND s.author = locked.author \
-                   AND s.schedule_id = locked.schedule_id \
-                 RETURNING s.instruction_id, s.instruction_created_at",
-            )
-            .bind(community)
-            .bind(reason)
-            .bind(now)
-            .fetch_all(tx.conn())
-            .await?
+            sqlx::query(bulk_cancel_sql!("", "$2", "$3"))
+                .bind(community)
+                .bind(reason)
+                .bind(now)
+                .fetch_all(tx.conn())
+                .await?
         }
         CancelTarget::Schedule {
             author,
@@ -1021,11 +996,11 @@ pub async fn cancel_schedules_in_transaction(
         } => {
             sqlx::query(
                 "UPDATE scheduled_sends \
-             SET state = 'cancelled', reason = $5, channel_id = NULL, \
-                 claimed_until = NULL, ended_at = $6, instruction_stored = false \
-             WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
-               AND state = 'pending' AND generation = $4 \
-             RETURNING instruction_id, instruction_created_at",
+                 SET state = 'cancelled', reason = $5, channel_id = NULL, \
+                     claimed_until = NULL, ended_at = $6, instruction_stored = false \
+                 WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
+                   AND state = 'pending' AND generation = $4 \
+                 RETURNING instruction_id, instruction_created_at",
             )
             .bind(community)
             .bind(author)
@@ -1427,61 +1402,6 @@ impl Db {
                 })
             })
             .collect()
-    }
-
-    /// Earliest Unix timestamp (seconds) after which scheduled-send work may
-    /// become actionable, or `None` when no active community has future pending
-    /// sends, overdue claimed retries, or unpublished cancellations.
-    ///
-    /// Uses `idx_scheduled_sends_awaiting_status`, `idx_scheduled_sends_pending_due`,
-    /// and `idx_scheduled_sends_pending_claimed` for pure `O(log N)` `LIMIT 1`
-    /// index seeks rather than sorting or scanning backlogs. Overdue unclaimed
-    /// pending rows (`not_before <= now` with no active claim) are deliberately
-    /// excluded: the release leader calls this immediately after `release_due`,
-    /// so any row still unclaimed belongs to a community whose Send Later flag
-    /// is off and is bounded by the leader's backstop sleep instead of hot-spinning.
-    #[datastore_span(name = "next_schedule_wake_at", system = "postgresql")]
-    pub async fn next_schedule_wake_at(&self, now: i64) -> Result<Option<i64>> {
-        let mut conn =
-            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
-        let next: Option<i64> = sqlx::query_scalar(
-            "SELECT MIN(wake_at) FROM ( \
-                (SELECT $1::bigint AS wake_at \
-                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
-                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
-                   AND s.state = 'cancelled' AND s.status_id IS NULL \
-                   AND (s.claimed_until IS NULL OR s.claimed_until <= $1) \
-                 LIMIT 1) \
-                UNION ALL \
-                (SELECT s.claimed_until AS wake_at \
-                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
-                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
-                   AND s.state = 'cancelled' AND s.status_id IS NULL \
-                   AND s.claimed_until IS NOT NULL \
-                   AND s.claimed_until > $1 \
-                 ORDER BY s.claimed_until ASC LIMIT 1) \
-                UNION ALL \
-                (SELECT s.not_before AS wake_at \
-                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
-                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
-                   AND s.state = 'pending' \
-                   AND s.not_before > $1 \
-                 ORDER BY s.not_before ASC LIMIT 1) \
-                UNION ALL \
-                (SELECT s.claimed_until AS wake_at \
-                 FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
-                 WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
-                   AND s.state = 'pending' \
-                   AND s.claimed_until IS NOT NULL \
-                   AND s.claimed_until > $1 \
-                   AND s.not_before <= $1 \
-                 ORDER BY s.claimed_until ASC LIMIT 1) \
-             ) AS candidates",
-        )
-        .bind(now)
-        .fetch_one(&mut *conn)
-        .await?;
-        Ok(next)
     }
 
     /// Claim an unpublished cancellation row until `until` so only one relay
@@ -1889,6 +1809,21 @@ impl Db {
         .bind(status_cutoff)
         .bind(text_cutoff)
         .fetch_all(&mut *conn)
+        .await?;
+        // Also prune a bounded batch of expired `nip_fi_disconnects` rows on
+        // the same connection so quiet or removed issuers do not retain expired
+        // records indefinitely.
+        let (storage_now_secs, _) = storage_clock_now_on(&mut conn).await?;
+        sqlx::query(
+            "DELETE FROM nip_fi_disconnects \
+             WHERE id IN ( \
+                 SELECT id FROM nip_fi_disconnects \
+                 WHERE retain_until_secs <= $1 LIMIT $2 \
+             )",
+        )
+        .bind(storage_now_secs)
+        .bind(EXPIRE_BATCH_LIMIT)
+        .execute(&mut *conn)
         .await?;
         drop(conn);
         let mut total = 0u64;

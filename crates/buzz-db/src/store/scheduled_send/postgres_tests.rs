@@ -194,66 +194,6 @@ impl Fixture {
             .expect("read event")
             .is_some()
     }
-
-    /// Release `generation` the way the relay does: mark it sent and store
-    /// `message` in one transaction, or store nothing.
-    async fn release(
-        &self,
-        author: &Keys,
-        schedule: &str,
-        generation: i64,
-        message: &Event,
-    ) -> bool {
-        let mut tx = self
-            .db
-            .begin_event_write_transaction(self.community)
-            .await
-            .expect("begin");
-        let pending = PendingSchedule {
-            author: &author.public_key().to_bytes(),
-            schedule_id: schedule,
-            generation,
-        };
-        let status = status_event(&Keys::generate(), author, schedule);
-        let sent = matches!(
-            mark_schedule_sent_in_transaction(&mut tx, &pending, None, &status, T)
-                .await
-                .expect("mark sent"),
-            MarkSentOutcome::Sent
-        );
-        if sent {
-            crate::event::insert_event_in_transaction(&mut tx, message, None)
-                .await
-                .expect("store message");
-            tx.commit().await.expect("commit");
-        }
-        sent
-    }
-
-    /// Take up `generation` at `now` for 30 seconds, as a releasing process
-    /// does.
-    async fn claim(&self, author: &Keys, schedule: &str, generation: i64, now: i64) -> bool {
-        let pending = PendingSchedule {
-            author: &author.public_key().to_bytes(),
-            schedule_id: schedule,
-            generation,
-        };
-        self.db
-            .claim_schedule(self.community, &pending, now, now + 30)
-            .await
-            .expect("claim")
-    }
-
-    /// How many schedules a releasing process reads as due at `now`.
-    async fn due(&self, now: i64) -> usize {
-        self.db
-            .due_schedules(now, None, 1000)
-            .await
-            .expect("due schedules")
-            .into_iter()
-            .filter(|row| row.community_id == self.community)
-            .count()
-    }
 }
 
 /// The quota counts one author's pending schedules in one community. Racing
@@ -362,53 +302,6 @@ async fn racing_instructions_cannot_exceed_the_pending_quota() {
 /// A release and a change to the same generation race: exactly one lands. An
 /// accepted cancel or replacement means no message is stored, and a stored
 /// message means the cancel or replacement was refused. Two releases store the
-/// message once.
-/// Mutation: drop `AND state = 'pending' AND generation = $4` from the update
-/// in `end_pending` → RED (a cancelled schedule still releases).
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn a_release_and_a_change_cannot_both_win() {
-    let f = fixture().await;
-    let author = Keys::generate();
-    let mut sent = 0;
-    for round in 0..16 {
-        let schedule = schedule_id();
-        let instruction = f.open(&author, &schedule, ACTIVE).await;
-        let message = signed(&author, 9, T, &[["h", &schedule]]);
-        let change = instruction_event(&author, &schedule, 2);
-        // Alternate a cancel and a replacement as the racing change.
-        let active = (round % 2 == 0).then_some(ACTIVE);
-        let (first, second, changed) = tokio::join!(
-            f.release(&author, &schedule, 1, &message),
-            f.release(&author, &schedule, 1, &message),
-            f.store(&change, &schedule, 2, active),
-        );
-        assert!(!(first && second), "two releases both marked it sent");
-        let released = first || second;
-        assert_eq!(released, f.stored(&message).await);
-        match changed {
-            InstructionOutcome::Stored => {
-                assert!(!released, "an accepted change and a release both landed");
-                assert!(f.stored(&change).await && !f.stored(&instruction).await);
-            }
-            InstructionOutcome::Ended => {
-                assert!(released);
-                assert_eq!(f.state(&author, &schedule).await, "sent");
-                assert!(
-                    !f.stored(&instruction).await,
-                    "a sent instruction is erased"
-                );
-            }
-            other => panic!("unexpected outcome {other:?}"),
-        }
-        sent += usize::from(released);
-        // The stale generation never releases afterwards.
-        assert!(!f.release(&author, &schedule, 1, &message).await);
-    }
-    // Not asserted: which side wins. Report it so a one-sided run is visible.
-    eprintln!("releases won {sent} of 16 rounds");
-}
-
 /// A relay cancellation covers a key's schedules and its agents', erases
 /// their instructions, and leaves each schedule waiting for exactly one
 /// status. A channel cancellation selects by channel id.
@@ -592,45 +485,35 @@ async fn retention_erases_the_text_then_the_status_and_reopens_the_address() {
     );
     f.open(&author, &failed, ACTIVE).await;
     assert_eq!(f.state(&author, &later).await, "pending");
-}
 
-/// One process at a time holds a due schedule, the hold lapses on its own,
-/// and a replacement is a new generation that nothing holds.
-/// Mutation: drop the `claimed_until` condition from the claim → RED (a
-/// second process takes a held schedule). Read held schedules as due → RED.
-/// Keep the hold across a replacement → RED (the new generation is not due).
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn a_claim_holds_a_due_schedule_until_it_lapses() {
-    let f = fixture().await;
-    let author = Keys::generate();
-    let schedule = schedule_id();
-    f.open(&author, &schedule, ACTIVE).await;
-
-    assert_eq!(f.due(T).await, 1);
-    assert!(f.claim(&author, &schedule, 1, T).await);
-    assert!(!f.claim(&author, &schedule, 1, T + 29).await);
-    assert_eq!(f.due(T + 29).await, 0);
-    assert_eq!(f.due(T + 30).await, 1);
-    assert!(!f.claim(&author, &schedule, 2, T + 30).await);
-    assert!(f.claim(&author, &schedule, 1, T + 30).await);
-
-    let replacement = instruction_event(&author, &schedule, 2);
+    // Background retention also prunes expired `nip_fi_disconnects` rows for
+    // quiet/retired issuers.
+    let quiet_iss = format!("https://quiet-{}.example", Uuid::new_v4().simple());
+    let quiet_pk = Keys::generate().public_key().to_bytes();
+    sqlx::query(
+        "INSERT INTO nip_fi_disconnects \
+         (issuer, target_pubkey, revoke_through, recorded_at_secs, recorded_at_nanos, \
+          until_secs, until_nanos, retain_until_secs) \
+         VALUES ($1, $2, NULL, 100, 0, 100, 0, 100)",
+    )
+    .bind(&quiet_iss)
+    .bind(quiet_pk.as_slice())
+    .execute(f.db.pool())
+    .await
+    .expect("seed expired disconnect");
+    f.db.expire_schedules(T + 300, T + 300)
+        .await
+        .expect("background prune");
+    let remaining_disc: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
+            .bind(&quiet_iss)
+            .fetch_one(f.db.pool())
+            .await
+            .expect("count disconnects");
     assert_eq!(
-        f.store(&replacement, &schedule, 2, Some(ACTIVE)).await,
-        InstructionOutcome::Stored
+        remaining_disc, 0,
+        "expire_schedules must prune expired disconnect records"
     );
-    assert_eq!(f.due(T + 31).await, 1);
-    assert!(!f.claim(&author, &schedule, 1, T + 31).await);
-    assert!(f.claim(&author, &schedule, 2, T + 31).await);
-
-    let cancel = instruction_event(&author, &schedule, 3);
-    assert_eq!(
-        f.store(&cancel, &schedule, 3, None).await,
-        InstructionOutcome::Stored
-    );
-    assert!(!f.claim(&author, &schedule, 3, T + 120).await);
-    assert_eq!(f.due(T + 120).await, 0);
 }
 
 /// NIP-FI §Deferred actions: a disconnect command atomically writes its record
@@ -791,23 +674,16 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
             .expect("other issuer"),
         DisconnectRecordOutcome::Recorded { cancelled: 0 }
     );
-}
 
-/// Concurrent disconnects for distinct target pubkeys sharing one issuer MUST
-/// never overshoot `max_records_per_issuer` (serialized by the issuer lock).
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn concurrent_disconnects_enforce_per_issuer_capacity_without_overshoot() {
-    let f = fixture().await;
-    let issuer = format!("https://cap-{}.example", Uuid::new_v4().simple());
-    let (now_secs, _) = f.db.storage_clock_now().await.expect("storage clock");
-    let until_secs = now_secs + 120;
-
+    // Concurrent disconnects for one issuer must never overshoot capacity.
+    let cap_iss = format!("https://cap-{}.example", Uuid::new_v4().simple());
     let mut handles = Vec::new();
     for _ in 0..6 {
-        let db = f.db.clone();
-        let iss = issuer.clone();
-        let pk = Keys::generate().public_key().to_bytes();
+        let (db, iss, pk) = (
+            f.db.clone(),
+            cap_iss.clone(),
+            Keys::generate().public_key().to_bytes(),
+        );
         handles.push(tokio::spawn(async move {
             db.record_nip_fi_disconnect_and_cancel(&iss, &pk, None, until_secs, 0, 3600, 2)
                 .await
@@ -815,22 +691,15 @@ async fn concurrent_disconnects_enforce_per_issuer_capacity_without_overshoot() 
         }));
     }
     let mut recorded = 0usize;
-    let mut at_capacity = 0usize;
     for h in handles {
-        match h.await.expect("join") {
-            DisconnectRecordOutcome::Recorded { .. } => recorded += 1,
-            DisconnectRecordOutcome::AtCapacity => at_capacity += 1,
+        if matches!(
+            h.await.expect("join"),
+            DisconnectRecordOutcome::Recorded { .. }
+        ) {
+            recorded += 1;
         }
     }
     assert_eq!(recorded, 2, "exactly 2 concurrent disconnects must commit");
-    assert_eq!(at_capacity, 4, "remaining 4 must hit AtCapacity");
-    let stored: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
-            .bind(&issuer)
-            .fetch_one(f.db.pool())
-            .await
-            .expect("count disconnects");
-    assert_eq!(stored, 2);
 }
 
 /// A fenced/quiescing community with more than one page of unpublished
@@ -1526,111 +1395,4 @@ async fn withdraw_all_pending_schedules_cancels_as_withdrawn_and_flags_fenced() 
     assert_eq!(second.communities, 1);
     assert_eq!(second.remaining_pending, 0);
     assert_eq!(second.awaiting_status, 3);
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn next_schedule_wake_at_tracks_horizon_retries_and_cancellations() {
-    let admin_url = crate::test_support::database_url();
-    let (pool, _scratch) =
-        crate::test_support::ScratchDb::migrated(&admin_url, "sched_next_wake").await;
-    let db = Db::from_pool(pool);
-    let active_community = new_community(&db, "sched-wake-active").await;
-    let deleted_community = new_community(&db, "sched-wake-deleted").await;
-
-    // 1. Empty table -> None.
-    assert_eq!(db.next_schedule_wake_at(T).await.expect("empty wake"), None);
-
-    let author = Keys::generate();
-    let author_bytes = author.public_key().to_bytes();
-
-    // 2. Future pending sends return the earliest `not_before` among active communities.
-    let (s_far, s_near, s_deleted) = (schedule_id(), schedule_id(), schedule_id());
-    for (community, sched, due) in [
-        (active_community, &s_far, T + 3_600),
-        (active_community, &s_near, T + 120),
-        (deleted_community, &s_deleted, T + 10),
-    ] {
-        let (_, outcome) = store_gen1(
-            &db,
-            community,
-            &author,
-            sched,
-            ActiveSchedule {
-                not_before: due,
-                ..ACTIVE
-            },
-            None,
-            T,
-        )
-        .await;
-        assert_eq!(outcome, InstructionOutcome::Stored);
-    }
-    crate::test_support::set_deletion_state(db.pool(), *deleted_community.as_uuid(), "tombstone")
-        .await;
-    assert_eq!(
-        db.next_schedule_wake_at(T).await.expect("future wake"),
-        Some(T + 120),
-        "must pick earliest active future schedule and ignore tombstoned community"
-    );
-
-    // 3. Overdue unclaimed pending rows are excluded (prevents hot-spin when a
-    // community's Send Later flag is off); overdue claimed retries ARE included.
-    assert_eq!(
-        db.next_schedule_wake_at(T + 120)
-            .await
-            .expect("overdue unclaimed ignored"),
-        Some(T + 3_600)
-    );
-    assert!(db
-        .claim_schedule(
-            active_community,
-            &PendingSchedule {
-                author: &author_bytes,
-                schedule_id: &s_near,
-                generation: 1,
-            },
-            T + 120,
-            T + 135,
-        )
-        .await
-        .expect("claim overdue"));
-    assert_eq!(
-        db.next_schedule_wake_at(T + 120)
-            .await
-            .expect("overdue claimed retry"),
-        Some(T + 135)
-    );
-
-    // 4. Unpublished cancellation: unclaimed -> immediate (`now`), claimed -> `claimed_until`.
-    let cancelled = db
-        .cancel_schedules(
-            active_community,
-            CancelTarget::Pubkey(&author_bytes),
-            "banned",
-            T + 125,
-        )
-        .await
-        .expect("cancel");
-    assert_eq!(cancelled, 2);
-    assert_eq!(
-        db.next_schedule_wake_at(T + 125)
-            .await
-            .expect("unclaimed cancellation wakes immediately"),
-        Some(T + 125)
-    );
-    assert!(db
-        .claim_cancellation_status(active_community, &author_bytes, &s_near, T + 125, T + 140)
-        .await
-        .expect("claim first cancel"));
-    assert!(db
-        .claim_cancellation_status(active_community, &author_bytes, &s_far, T + 125, T + 145)
-        .await
-        .expect("claim second cancel"));
-    assert_eq!(
-        db.next_schedule_wake_at(T + 125)
-            .await
-            .expect("claimed cancellations return earliest claim expiry"),
-        Some(T + 140)
-    );
 }

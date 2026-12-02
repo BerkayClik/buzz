@@ -2,9 +2,8 @@
 //! statuses of the schedules the relay cancelled.
 //!
 //! One relay process at a time holds the [`SCHEDULED_RELEASE_LOCK_KEY`] session
-//! advisory lock via [`buzz_db::SessionLeader`], running horizon sleep
-//! (`next_schedule_wake_at`) capped at [`BACKSTOP_POLL`] and waking early on
-//! cross-pod Redis pub/sub nudges (`buzz:scheduled-send:wake`). Standby
+//! advisory lock via [`buzz_db::SessionLeader`], polling every
+//! [`LEADER_POLL_EVERY`] (waking immediately on local `Notify` nudges). Standby
 //! processes check the session lock every [`FOLLOWER_POLL_EVERY`] and execute
 //! zero queries against `scheduled_sends`.
 //!
@@ -14,7 +13,7 @@
 //! leader handoff overlap no duplicate message can be stored or fanned out.
 
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,10 +23,9 @@ use buzz_db::scheduled_send::{
     CancelTarget, DueNipFi, DueSchedule, MarkSentOutcome, PendingSchedule,
 };
 use buzz_db::{DbError, SessionLeader};
-use buzz_pubsub::ScheduledSendWake;
 use futures_util::StreamExt;
 use nostr::{Event, PublicKey};
-use tokio::sync::broadcast;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -47,17 +45,10 @@ use crate::state::AppState;
 pub(crate) const SCHEDULED_RELEASE_LOCK_KEY: i64 = 0x4255_5A5A_5343_4844;
 /// Maximum startup jitter so pods booting together do not race the lock in step.
 const STARTUP_JITTER_MAX: Duration = Duration::from_secs(1);
-/// Maximum sleep for the active leader when no schedule is due sooner. Also
-/// backstops any dropped Redis pub/sub wake nudge well inside `RELEASE_WINDOW`.
-const BACKSTOP_POLL: Duration = Duration::from_secs(60);
-/// Schedules accepted with `not_before` within this horizon of `now` emit a
-/// wake nudge so a sleeping leader pulls its deadline forward immediately.
-pub(crate) const WAKE_NOTIFY_HORIZON_SECS: i64 = BACKSTOP_POLL.as_secs() as i64 + 5;
+/// Poll interval for the single active leader (0.4 QPS total across the fleet).
+const LEADER_POLL_EVERY: Duration = Duration::from_secs(5);
 /// How often standby pods attempt to acquire [`SCHEDULED_RELEASE_LOCK_KEY`].
 const FOLLOWER_POLL_EVERY: Duration = Duration::from_secs(15);
-/// Small cushion past an integer second boundary so `Utc::now().timestamp()`
-/// reaches `wake_at` on the first wake without an early-wake double probe.
-const WAKE_CUSHION: Duration = Duration::from_millis(50);
 /// Initial pause after a failed pass or lock attempt; doubles on consecutive
 /// failures up to [`FAILED_PASS_MAX_PAUSE`].
 const FAILED_PASS_MIN_PAUSE: Duration = Duration::from_secs(2);
@@ -231,81 +222,6 @@ fn follower_pause(base: Duration, consecutive_failures: u32, jitter_unit: f64) -
     }
 }
 
-/// How long the active leader should sleep before its next pass given the
-/// current wall clock in milliseconds (`now_millis`), the earliest actionable
-/// Unix second (`next_wake_secs`), and the maximum backstop duration.
-fn leader_wait_duration(
-    now_millis: i64,
-    next_wake_secs: Option<i64>,
-    backstop: Duration,
-) -> Duration {
-    let Some(wake_secs) = next_wake_secs else {
-        return backstop;
-    };
-    let now_secs = now_millis.div_euclid(1_000);
-    if wake_secs <= now_secs {
-        return Duration::ZERO;
-    }
-    let target_ms = wake_secs
-        .saturating_mul(1_000)
-        .saturating_add(WAKE_CUSHION.as_millis() as i64);
-    let delta_ms = target_ms.saturating_sub(now_millis).max(1) as u64;
-    Duration::from_millis(delta_ms).min(backstop)
-}
-
-/// Drain any wake hints already buffered before a pass begins so the leader
-/// only wakes on hints published after the database read starts.
-fn drain_wakes(wake_rx: &mut broadcast::Receiver<ScheduledSendWake>) {
-    while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = wake_rx.try_recv() {}
-}
-
-/// Sleep until `initial_wait` elapses, `cancel` fires, or a wake hint arrives
-/// with an earlier deadline. A lagged broadcast wakes immediately; a closed
-/// broadcast stops polling and waits out the remaining sleep cleanly without
-/// spinning.
-async fn wait_for_wake(
-    initial_wait: Duration,
-    wake_rx: &mut broadcast::Receiver<ScheduledSendWake>,
-    cancel: &CancellationToken,
-    now_millis: &(dyn Fn() -> i64 + Sync),
-) {
-    if initial_wait.is_zero() || cancel.is_cancelled() {
-        return;
-    }
-    let mut deadline = tokio::time::Instant::now() + initial_wait;
-    let sleep = tokio::time::sleep_until(deadline);
-    tokio::pin!(sleep);
-    let mut wake_open = true;
-    loop {
-        if !wake_open {
-            tokio::select! {
-                () = sleep.as_mut() => return,
-                () = cancel.cancelled() => return,
-            }
-        }
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            () = &mut sleep => return,
-            recv = wake_rx.recv() => match recv {
-                Ok(ScheduledSendWake { wake_at }) => {
-                    let now_inst = tokio::time::Instant::now();
-                    let remaining = deadline.saturating_duration_since(now_inst);
-                    let candidate = leader_wait_duration(now_millis(), Some(wake_at), remaining);
-                    if candidate.is_zero() {
-                        return;
-                    }
-                    if candidate < remaining {
-                        deadline = now_inst + candidate;
-                        sleep.as_mut().reset(deadline);
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => return,
-                Err(broadcast::error::RecvError::Closed) => wake_open = false,
-            },
-        }
-    }
-}
-
 async fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> bool {
     tokio::select! {
         () = cancel.cancelled() => true,
@@ -313,16 +229,16 @@ async fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> bool
     }
 }
 
-fn record_leader_gauge(is_leader: bool) {
-    metrics::gauge!("buzz_scheduled_release_is_leader").set(if is_leader { 1.0 } else { 0.0 });
+async fn wait_or_wake(duration: Duration, wake: &Notify, cancel: &CancellationToken) {
+    tokio::select! {
+        () = cancel.cancelled() => {}
+        () = wake.notified() => {}
+        () = tokio::time::sleep(duration) => {}
+    }
 }
 
-fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
+fn record_leader_gauge(is_leader: bool) {
+    metrics::gauge!("buzz_scheduled_release_is_leader").set(if is_leader { 1.0 } else { 0.0 });
 }
 
 /// Release due schedules until graceful shutdown (`scheduled_release_cancel`).
@@ -344,28 +260,25 @@ pub async fn run(state: Arc<AppState>) {
     run_leader_loop(
         state,
         SCHEDULED_RELEASE_LOCK_KEY,
-        BACKSTOP_POLL,
+        LEADER_POLL_EVERY,
         FOLLOWER_POLL_EVERY,
     )
     .await;
 }
 
-/// Leader-elected horizon-sleep release loop with injectable lock key and
-/// intervals for Postgres integration tests. Exits cleanly on
-/// `state.scheduled_release_cancel`, finishing any in-flight pass before
-/// dropping its [`SessionLeader`] guard.
+/// Leader-elected release loop with injectable lock key and poll intervals for
+/// Postgres integration tests. Exits cleanly on `state.scheduled_release_cancel`,
+/// finishing any in-flight pass before dropping its [`SessionLeader`] guard.
 pub(crate) async fn run_leader_loop(
     state: Arc<AppState>,
     lock_key: i64,
-    backstop: Duration,
+    leader_poll: Duration,
     follower_poll: Duration,
 ) {
     let clock = || chrono::Utc::now().timestamp();
-    let clock_millis = || chrono::Utc::now().timestamp_millis();
     let cancel = state.scheduled_release_cancel.clone();
-    let mut wake_rx = state.pubsub.subscribe_scheduled_send_wake();
+    let wake = Arc::clone(&state.scheduled_release_wake);
     let mut leader: Option<SessionLeader> = None;
-    let mut wake_sub_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut next_retention: Option<Instant> = None;
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
@@ -375,9 +288,6 @@ pub(crate) async fn run_leader_loop(
             if !guard.is_live().await {
                 warn!("scheduled send leader lock session lost; re-electing");
                 leader = None;
-                if let Some(handle) = wake_sub_handle.take() {
-                    handle.abort();
-                }
                 record_leader_gauge(false);
             }
         }
@@ -386,10 +296,6 @@ pub(crate) async fn run_leader_loop(
                 Ok(Some(acquired)) => {
                     info!("acquired scheduled send release leader lock");
                     leader = Some(acquired);
-                    let pubsub_for_wake = Arc::clone(&state.pubsub);
-                    wake_sub_handle = Some(tokio::spawn(async move {
-                        pubsub_for_wake.run_scheduled_send_wake_subscriber().await
-                    }));
                     consecutive_failures = 0;
                     record_leader_gauge(true);
                 }
@@ -420,9 +326,11 @@ pub(crate) async fn run_leader_loop(
             break;
         }
 
-        // Drain stale wake hints before reading the DB so any write committed
-        // after this pass begins stays buffered for `wait_for_wake`.
-        drain_wakes(&mut wake_rx);
+        // Register notification before reading DB so any same-pod write that
+        // commits during `run_pass` wakes the next sleep immediately.
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
 
         let retention = next_retention.is_none_or(|at| Instant::now() >= at);
         match run_pass(&state, &clock, retention).await {
@@ -438,55 +346,28 @@ pub(crate) async fn run_leader_loop(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let next_wake = match state.db.next_schedule_wake_at(clock()).await {
-                    Ok(db_next) => {
-                        if outcome.had_unclaimed_error {
-                            consecutive_failures = consecutive_failures.saturating_add(1);
-                        } else {
-                            consecutive_failures = 0;
-                        }
-                        min_opt(db_next, outcome.earliest_disabled_expiry)
-                    }
-                    Err(e) => {
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        error!(
-                            consecutive_failures,
-                            "scheduled send next-wake lookup failed: {e}"
-                        );
-                        let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
-                        wait_for_wake(pause, &mut wake_rx, &cancel, &clock_millis).await;
-                        continue;
-                    }
+                let wait = if outcome.had_unclaimed_error {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    failed_pass_pause(consecutive_failures, rand::random::<f64>())
+                } else {
+                    consecutive_failures = 0;
+                    leader_poll
                 };
-                let mut wait = leader_wait_duration(clock_millis(), next_wake, backstop);
-                if outcome.had_unclaimed_error {
-                    // An unclaimed due row is excluded from `next_schedule_wake_at`
-                    // (to avoid disabled-community hot spins). Clamp `wait` to
-                    // `failed_pass_pause` so transient DB errors retry in 2s..30s
-                    // instead of stalling for the full 60s backstop.
-                    let backoff = failed_pass_pause(consecutive_failures, rand::random::<f64>());
-                    wait = if wait.is_zero() {
-                        backoff
-                    } else {
-                        wait.min(backoff)
-                    };
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = notified.as_mut() => {}
+                    () = tokio::time::sleep(wait) => {}
                 }
-                wait_for_wake(wait, &mut wake_rx, &cancel, &clock_millis).await;
             }
             Err(e) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
                 let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
-                if sleep_or_cancel(pause, &cancel).await {
-                    break;
-                }
+                wait_or_wake(pause, &wake, &cancel).await;
             }
         }
     }
 
-    if let Some(handle) = wake_sub_handle.take() {
-        handle.abort();
-    }
     if leader.take().is_some() {
         record_leader_gauge(false);
         info!("resigned scheduled send release leader lock for shutdown");
@@ -494,9 +375,6 @@ pub(crate) async fn run_leader_loop(
 }
 
 pub(crate) struct PassOutcome {
-    /// Earliest `not_before + RELEASE_WINDOW + 1` among overdue rows skipped
-    /// because their community's Send Later flag is currently off.
-    earliest_disabled_expiry: Option<i64>,
     /// Whether a transient error left an unclaimed row behind on this pass.
     had_unclaimed_error: bool,
     /// `Some(true)` if retention ran and succeeded, `Some(false)` if it failed
@@ -517,7 +395,6 @@ pub(crate) async fn run_pass(
     let release_pass = if state.scheduled_release_cancel.is_cancelled() {
         ReleasePassResult {
             had_work: false,
-            earliest_disabled_expiry: None,
             had_unclaimed_error: false,
         }
     } else {
@@ -547,7 +424,6 @@ pub(crate) async fn run_pass(
         None
     };
     Ok(PassOutcome {
-        earliest_disabled_expiry: release_pass.earliest_disabled_expiry,
         had_unclaimed_error,
         retention_succeeded,
     })
@@ -555,7 +431,6 @@ pub(crate) async fn run_pass(
 
 struct ReleasePassResult {
     had_work: bool,
-    earliest_disabled_expiry: Option<i64>,
     had_unclaimed_error: bool,
 }
 
@@ -576,14 +451,11 @@ async fn release_due_pass(
 ) -> Result<ReleasePassResult, DbError> {
     let mut after = None;
     let mut had_work = false;
-    let earliest_disabled = AtomicI64::new(i64::MAX);
     let had_unclaimed_error = AtomicBool::new(false);
     loop {
         if state.scheduled_release_cancel.is_cancelled() {
-            let expiry = earliest_disabled.load(Ordering::Relaxed);
             return Ok(ReleasePassResult {
                 had_work,
-                earliest_disabled_expiry: (expiry != i64::MAX).then_some(expiry),
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
             });
         }
@@ -594,7 +466,6 @@ async fn release_due_pass(
         if !page.is_empty() {
             had_work = true;
         }
-        let earliest_ref = &earliest_disabled;
         let unclaimed_err_ref = &had_unclaimed_error;
         futures_util::stream::iter(&page)
             .for_each_concurrent(RELEASE_CONCURRENCY, |due| async move {
@@ -605,11 +476,6 @@ async fn release_due_pass(
                 if now <= due.not_before.saturating_add(RELEASE_WINDOW)
                     && !is_enabled(state, due.community_id)
                 {
-                    let expiry = due
-                        .not_before
-                        .saturating_add(RELEASE_WINDOW)
-                        .saturating_add(1);
-                    earliest_ref.fetch_min(expiry, Ordering::Relaxed);
                     return;
                 }
                 match release_one(state, due, now).await {
@@ -621,10 +487,8 @@ async fn release_due_pass(
             })
             .await;
         if (page.len() as i64) < PAGE {
-            let expiry = earliest_disabled.load(Ordering::Relaxed);
             return Ok(ReleasePassResult {
                 had_work,
-                earliest_disabled_expiry: (expiry != i64::MAX).then_some(expiry),
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
             });
         }
@@ -1209,82 +1073,6 @@ mod tests {
         assert_eq!(failed_pass_pause(5, 0.0), FAILED_PASS_MAX_PAUSE);
         assert_eq!(failed_pass_pause(u32::MAX, 0.0), FAILED_PASS_MAX_PAUSE);
         assert_eq!(failed_pass_pause(u32::MAX, 1.0), Duration::from_secs(24));
-    }
-
-    #[test]
-    fn leader_wait_duration_respects_horizon_cushion_and_backstop() {
-        let backstop = Duration::from_secs(60);
-        // No pending work -> full backstop sleep.
-        assert_eq!(leader_wait_duration(1_000_000, None, backstop), backstop);
-        // Already due or immediate wake (0) -> zero wait.
-        assert_eq!(
-            leader_wait_duration(1_000_500, Some(0), backstop),
-            Duration::ZERO
-        );
-        assert_eq!(
-            leader_wait_duration(1_000_500, Some(1_000), backstop),
-            Duration::ZERO
-        );
-        // Sub-second precision: 1000.900s waiting for 1001s -> 100ms + 50ms cushion.
-        assert_eq!(
-            leader_wait_duration(1_000_900, Some(1_001), backstop),
-            Duration::from_millis(150)
-        );
-        // 12 hours away -> capped at backstop.
-        assert_eq!(
-            leader_wait_duration(1_000_000, Some(1_000 + 12 * 3600), backstop),
-            backstop
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn wait_for_wake_handles_pull_forward_immediate_lagged_and_closed() {
-        let (tx, mut rx) = broadcast::channel(2);
-        let cancel = CancellationToken::new();
-        let origin_ms: i64 = 1_900_000_000_000;
-        let started = tokio::time::Instant::now();
-        let now_ms = move || origin_ms + started.elapsed().as_millis() as i64;
-
-        // Far-future wake (12h away) ignored; near-term wake (10s away) pulls deadline forward.
-        tx.send(ScheduledSendWake {
-            wake_at: 1_900_000_000 + 12 * 3600,
-        })
-        .expect("far wake");
-        tx.send(ScheduledSendWake {
-            wake_at: 1_900_000_010,
-        })
-        .expect("near wake");
-        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
-        assert_eq!(started.elapsed(), Duration::from_millis(10_050));
-
-        // Immediate cancellation wake (0) breaks out immediately.
-        let t1 = tokio::time::Instant::now();
-        tx.send(ScheduledSendWake { wake_at: 0 }).expect("now wake");
-        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
-        assert_eq!(t1.elapsed(), Duration::ZERO);
-
-        // Lagged broadcast receiver wakes immediately rather than dropping a hint.
-        for _ in 0..3 {
-            tx.send(ScheduledSendWake {
-                wake_at: 9_999_999_999,
-            })
-            .expect("overflow capacity=2");
-        }
-        let t2 = tokio::time::Instant::now();
-        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
-        assert_eq!(t2.elapsed(), Duration::ZERO);
-
-        // Closed channel waits out the remaining sleep cleanly without spinning.
-        drop(tx);
-        let t3 = tokio::time::Instant::now();
-        wait_for_wake(Duration::from_secs(5), &mut rx, &cancel, &now_ms).await;
-        assert_eq!(t3.elapsed(), Duration::from_secs(5));
-
-        // Shutdown cancellation wakes immediately even with a closed broadcast.
-        cancel.cancel();
-        let t4 = tokio::time::Instant::now();
-        wait_for_wake(Duration::from_secs(60), &mut rx, &cancel, &now_ms).await;
-        assert_eq!(t4.elapsed(), Duration::ZERO);
     }
 
     #[test]

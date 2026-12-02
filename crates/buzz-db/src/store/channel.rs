@@ -1921,8 +1921,6 @@ pub struct DeletedChannel {
     pub channel_type: String,
     /// The pubkeys of its active members, oldest first.
     pub members: Vec<Vec<u8>>,
-    /// Number of pending NIP-SL scheduled sends cancelled by this deletion.
-    pub cancelled_schedules: u64,
 }
 
 /// [`soft_delete_channel`], also returning who was a member at the deletion's
@@ -1964,7 +1962,7 @@ pub async fn soft_delete_channel_capturing_members(
     .await?;
     soft_delete_on(&mut writer).await?;
     drop(writer);
-    let cancelled_schedules = crate::scheduled_send::cancel_schedules_in_transaction(
+    crate::scheduled_send::cancel_schedules_in_transaction(
         &mut tx,
         crate::scheduled_send::CancelTarget::Channel(channel_id),
         "channel_deleted",
@@ -1975,7 +1973,6 @@ pub async fn soft_delete_channel_capturing_members(
     Ok(Some(DeletedChannel {
         channel_type,
         members,
-        cancelled_schedules,
     }))
 }
 

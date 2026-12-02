@@ -656,9 +656,8 @@ pub(crate) async fn accept(
     let stored = accepted(outcome)?;
     if stored {
         if let Form::Active { not_before } = instruction.form {
-            if not_before <= now.saturating_add(super::scheduled_release::WAKE_NOTIFY_HORIZON_SECS)
-            {
-                state.notify_scheduled_send_wake(not_before);
+            if not_before <= now + 5 {
+                state.notify_scheduled_send_wake();
             }
         }
         deliver(tenant, state, event).await;

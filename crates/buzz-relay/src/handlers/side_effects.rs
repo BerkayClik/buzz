@@ -2890,10 +2890,8 @@ async fn handle_delete_group(
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
 
-    if let Some(ref deleted_channel) = deleted {
-        if deleted_channel.cancelled_schedules > 0 {
-            state.notify_scheduled_send_wake(0);
-        }
+    if deleted.is_some() {
+        state.notify_scheduled_send_wake();
     } else {
         warn!(channel = %channel_id, "channel already deleted or not found");
     }

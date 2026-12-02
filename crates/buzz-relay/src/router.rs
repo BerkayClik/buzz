@@ -26,7 +26,7 @@ use tower_http::trace::TraceLayer;
 use crate::access::{AuthMethod, AuthResult};
 use crate::api;
 use crate::audio;
-use crate::connection::handle_connection_with_permit;
+use crate::connection::handle_connection;
 use crate::metrics::track_metrics;
 use crate::nip11::{nip11_response, relay_info_handler};
 use crate::nip_fi_core::http_denial;
@@ -1064,34 +1064,11 @@ async fn nip11_or_ws_handler(
             if state.shutting_down.load(Ordering::Relaxed) {
                 return (StatusCode::SERVICE_UNAVAILABLE, "relay restarting").into_response();
             }
-            // Acquire the connection slot before sampling the durable storage
-            // clock so connection-limit refusals during a reconnect storm do
-            // not touch the writer pool.
-            let Ok(conn_permit) = state.conn_semaphore.clone().try_acquire_owned() else {
-                tracing::warn!(
-                    peer_addr = %addr,
-                    client_ip = client_ip.map(tracing::field::display),
-                    "Connection limit reached, rejecting"
-                );
-                crate::access::CloseLine::open(
-                    uuid::Uuid::new_v4(),
-                    tenant.community(),
-                    addr,
-                    client_ip,
-                )
-                .refused("connection_limit");
-                return (StatusCode::SERVICE_UNAVAILABLE, "connection limit reached")
-                    .into_response();
-            };
-            // Capture the upgrade instant here — after every cheap refusal
-            // (early deny-map bounce, shutdown, connection limit) and before
-            // `on_upgrade` and the normative deny-set check in `handlers/auth.rs`.
-            // Recording a local monotonic `Instant` costs ~20 ns and zero DB
-            // queries; if a `kind:30360` arrives on this socket, its write tx
-            // back-projects `admitted_at_mono.elapsed()` onto Postgres
-            // `clock_timestamp()`. [FI-TRACE-LEASE-BOUND, FI-TRACE-DEFERRED-ACTIONS]
+            // Capture the upgrade instant here — before the on_upgrade callback
+            // fires — so the NIP-FI session partition is rooted at the HTTP
+            // handshake, not the post-community-active-check instant.
+            // [FI-TRACE-LEASE-BOUND]
             let connection_time = chrono::Utc::now();
-            let admitted_at_mono = std::time::Instant::now();
             let shadow = shadow_assertion.map(|(a, community)| {
                 crate::nip_fi_shadow_session::ShadowSession::start(
                     &state,
@@ -1103,7 +1080,7 @@ async fn nip11_or_ws_handler(
             });
             limit_relay_websocket(ws, max_frame_bytes)
                 .on_upgrade(move |socket| {
-                    handle_connection_with_permit(
+                    handle_connection(
                         socket,
                         state,
                         addr,
@@ -1113,8 +1090,6 @@ async fn nip11_or_ws_handler(
                         shadow,
                         shadow_line,
                         connection_time,
-                        admitted_at_mono,
-                        Some(conn_permit),
                     )
                 })
                 .into_response()

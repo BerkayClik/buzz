@@ -182,7 +182,7 @@ async fn disconnect_with_capacity(
                         cancelled,
                     }) => {
                         if cancelled > 0 {
-                            state.notify_scheduled_send_wake(0);
+                            state.notify_scheduled_send_wake();
                         }
                     }
                     Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {

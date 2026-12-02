@@ -1475,60 +1475,6 @@ pub const THREAD_SUMMARY_REFRESH_INTERVAL: std::time::Duration = std::time::Dura
 /// local fan-out). A hung refresh is abandoned so its root keeps emitting.
 pub const THREAD_SUMMARY_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-const SCHEDULED_WAKE_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-
-#[derive(Debug, Default)]
-struct ScheduledWakeCoalescer {
-    last_published_at: Option<Instant>,
-    pending_wake: Option<i64>,
-    trailing_armed: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScheduledWakeAction {
-    PublishNow,
-    ScheduleTrailing(std::time::Duration),
-    MergedIntoPending,
-}
-
-impl ScheduledWakeCoalescer {
-    fn record(&mut self, now: Instant, wake_at: i64) -> ScheduledWakeAction {
-        let elapsed = self
-            .last_published_at
-            .map(|prev| now.saturating_duration_since(prev));
-        match elapsed {
-            None => {
-                self.last_published_at = Some(now);
-                self.pending_wake = None;
-                ScheduledWakeAction::PublishNow
-            }
-            Some(d) if d >= SCHEDULED_WAKE_COALESCE_WINDOW && !self.trailing_armed => {
-                self.last_published_at = Some(now);
-                self.pending_wake = None;
-                ScheduledWakeAction::PublishNow
-            }
-            Some(d) => {
-                self.pending_wake = Some(self.pending_wake.map_or(wake_at, |p| p.min(wake_at)));
-                if self.trailing_armed {
-                    ScheduledWakeAction::MergedIntoPending
-                } else {
-                    self.trailing_armed = true;
-                    ScheduledWakeAction::ScheduleTrailing(
-                        SCHEDULED_WAKE_COALESCE_WINDOW.saturating_sub(d),
-                    )
-                }
-            }
-        }
-    }
-
-    fn take_trailing(&mut self, now: Instant) -> Option<i64> {
-        self.trailing_armed = false;
-        let wake = self.pending_wake.take()?;
-        self.last_published_at = Some(now);
-        Some(wake)
-    }
-}
-
 /// Shared application state, cloned cheaply via inner `Arc` fields.
 #[derive(Clone)]
 pub struct AppState {
@@ -1564,9 +1510,8 @@ pub struct AppState {
     /// in-flight releases finish `commit() + deliver()` and the session lock is
     /// released immediately instead of being held through drain.
     pub scheduled_release_cancel: CancellationToken,
-    /// Trailing-edge coalescer for cross-pod Redis wake nudges (at most 1
-    /// publish/second under bursts, never dropping a subsequent wake).
-    scheduled_wake_coalescer: Arc<std::sync::Mutex<ScheduledWakeCoalescer>>,
+    /// In-process wake signal for the scheduled-send release leader on this pod.
+    pub scheduled_release_wake: Arc<tokio::sync::Notify>,
     /// Per-process monotonic-to-Postgres `clock_timestamp()` calibration anchor
     /// refreshed every 60 s when NIP-FI deferred actions are enabled, freezing
     /// session admission times at WS upgrade / HTTP admission with <= 70 ms
@@ -1953,9 +1898,7 @@ impl AppState {
             community_revalidator_cancel: CancellationToken::new(),
             push_cancel: CancellationToken::new(),
             scheduled_release_cancel: CancellationToken::new(),
-            scheduled_wake_coalescer: Arc::new(std::sync::Mutex::new(
-                ScheduledWakeCoalescer::default(),
-            )),
+            scheduled_release_wake: Arc::new(tokio::sync::Notify::new()),
             storage_clock_anchor: Arc::new(std::sync::RwLock::new(None)),
             community_disconnect_publish_attempts: Arc::new(AtomicU64::new(0)),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
@@ -2674,61 +2617,10 @@ impl AppState {
         anchor.and_then(|a| a.project_admission_time(admitted_at_mono))
     }
 
-    /// Nudge the scheduled-send release leader (locally and across pods) that
-    /// work is actionable at or before `wake_at` (Unix seconds; `0` means now).
-    ///
-    /// Fire-and-forget: local receivers are notified synchronously so same-pod
-    /// wakes do not depend on Redis loopback. Cross-pod Redis `PUBLISH` calls
-    /// use trailing-edge coalescing over a 1-second window: the first nudge
-    /// publishes immediately; any nudges arriving within the next second merge
-    /// to their earliest `wake_at` and flush once when the window closes, so
-    /// burst fan-out stays `<= 1/s` while a second immediate cancellation or
-    /// "send now" is delayed by at most 1 s instead of stalling for 60 s.
-    pub fn notify_scheduled_send_wake(&self, wake_at: i64) {
-        if !crate::handlers::scheduled_send::relay_can_run_send_later(self) {
-            return;
-        }
-        let wake = buzz_pubsub::ScheduledSendWake { wake_at };
-        self.pubsub.notify_scheduled_send_wake_local(wake);
-        let action = {
-            let mut guard = self
-                .scheduled_wake_coalescer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.record(std::time::Instant::now(), wake_at)
-        };
-        match action {
-            ScheduledWakeAction::PublishNow => {
-                let pubsub = Arc::clone(&self.pubsub);
-                tokio::spawn(async move {
-                    if let Err(e) = pubsub.publish_scheduled_send_wake(wake).await {
-                        tracing::warn!("Failed to publish scheduled-send wake nudge: {e}");
-                    }
-                });
-            }
-            ScheduledWakeAction::ScheduleTrailing(delay) => {
-                let coalescer = Arc::clone(&self.scheduled_wake_coalescer);
-                let pubsub = Arc::clone(&self.pubsub);
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let pending = {
-                        let mut guard = coalescer.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.take_trailing(std::time::Instant::now())
-                    };
-                    if let Some(trailing_wake_at) = pending {
-                        let trailing = buzz_pubsub::ScheduledSendWake {
-                            wake_at: trailing_wake_at,
-                        };
-                        if let Err(e) = pubsub.publish_scheduled_send_wake(trailing).await {
-                            tracing::warn!(
-                                "Failed to publish trailing scheduled-send wake nudge: {e}"
-                            );
-                        }
-                    }
-                });
-            }
-            ScheduledWakeAction::MergedIntoPending => {}
-        }
+    /// Wake the scheduled-send release leader on this pod immediately (no-op if
+    /// another pod holds leadership; that leader picks up work on its 5 s poll).
+    pub fn notify_scheduled_send_wake(&self) {
+        self.scheduled_release_wake.notify_one();
     }
 
     /// Consumes cross-pod connection-control commands until the broadcast closes.
@@ -6601,32 +6493,5 @@ pub(crate) mod tests {
             }
             other => panic!("expected a restart close frame, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn scheduled_wake_coalescer_flushes_trailing_without_dropping_immediate_wakes() {
-        let mut c = super::ScheduledWakeCoalescer::default();
-        let t0 = Instant::now();
-        // First immediate wake publishes right away.
-        assert_eq!(c.record(t0, 0), super::ScheduledWakeAction::PublishNow);
-        // Second immediate wake 200 ms later arms one trailing flush instead of dropping.
-        assert_eq!(
-            c.record(t0 + std::time::Duration::from_millis(200), 0),
-            super::ScheduledWakeAction::ScheduleTrailing(std::time::Duration::from_millis(800))
-        );
-        // Additional burst nudges inside the window merge to minimum wake_at.
-        assert_eq!(
-            c.record(t0 + std::time::Duration::from_millis(500), 1_900_000_000),
-            super::ScheduledWakeAction::MergedIntoPending
-        );
-        // Trailing flush emits minimum wake_at (0) and resets the window.
-        let t1 = t0 + std::time::Duration::from_secs(1);
-        assert_eq!(c.take_trailing(t1), Some(0));
-        assert_eq!(c.take_trailing(t1), None);
-        // After a full quiet window, the next nudge publishes immediately again.
-        assert_eq!(
-            c.record(t1 + std::time::Duration::from_secs(2), 1_900_000_010),
-            super::ScheduledWakeAction::PublishNow
-        );
     }
 }

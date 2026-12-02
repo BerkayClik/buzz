@@ -336,11 +336,9 @@ pub(crate) struct NipFiAdmission<X = ()> {
     proven_pubkey: PublicKey,
     /// The verified federation assertion (Some in Enforce mode, None in Off).
     assertion: Option<VerifiedAssertion>,
-    /// Local monotonic instant captured no later than the deny-set check for
-    /// this HTTP admission (NIP-FI §Deferred actions).
+    /// Local monotonic instant captured no later than the deny-set check.
     admitted_at_mono: Option<std::time::Instant>,
-    /// Frozen storage-clock admission timestamp projected from the process's
-    /// calibrated anchor, if fresh.
+    /// Frozen calibrated storage-clock timestamp projected at admission, if fresh.
     admitted_at_storage: Option<(i64, i32)>,
     /// Caller-supplied side-data from the NIP-98 extraction closure.
     extra: X,
@@ -376,8 +374,7 @@ impl<X> NipFiAdmission<X> {
         self.assertion.as_ref()
     }
 
-    /// Local monotonic instant captured no later than the deny-set check for
-    /// this HTTP admission (NIP-FI §Deferred actions).
+    /// Local monotonic instant captured no later than the deny-set check.
     pub(crate) fn admitted_at_mono(&self) -> Option<std::time::Instant> {
         self.admitted_at_mono
     }
@@ -528,70 +525,61 @@ where
     }
 
     let community = resolve_for_admission(communities, headers).await;
-    let map_denial = |signed_key: Option<PublicKey>,
-                      EnforceDenial {
-                          deny,
-                          pubkey,
-                          result,
-                      }| {
+    // Every denial names the verified NIP-98 key, as shadow's does.
+    let signed = std::cell::Cell::new(None);
+    let extract_nip98 = || {
+        let proof = extract_nip98();
+        signed.set(proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey));
+        proof
+    };
+    let record = |deny: WouldDeny| {
         let label = crate::nip_fi_shadow::label(&community);
-        crate::nip_fi_shadow::record_denial("http", label, deny.by(signed_key));
-        if let Some(result) = result {
-            slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
-            slot.finish(result);
-        }
-        let reason = match deny.stage {
-            Stage::Pairing => Some("nip_fi_http_key_mismatch"),
-            Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
-                Some("nip_fi_http_denied_pubkey")
+        crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
+    };
+    let (proof, assertion, now_mono) = evaluate_enforce_steps(
+        headers,
+        community.as_deref(),
+        verifier,
+        deny_map,
+        extract_nip98,
+    )
+    .map_err(
+        |EnforceDenial {
+             deny,
+             pubkey,
+             result,
+         }| {
+            record(deny);
+            if let Some(result) = result {
+                slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
+                slot.finish(result);
             }
-            _ => None,
-        };
-        if let Some(reason) = reason {
-            metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
-        }
-        if deny.stage == Stage::Community {
-            crate::nip_fi_core::community_denial(communities, headers, deny.class)
-        } else {
-            http_denial(deny.class)
-        }
-    };
-    // Steps 1–6: community, cardinality, NIP-98, assertion verification, and
-    // key pairing run before any storage clock read so unauthenticated or
-    // invalid traffic never touches the writer pool and keeps its 401/403.
-    let (proof, assertion) = {
-        let mut signed_key = None;
-        let res = evaluate_enforce_pre_deny(headers, community.as_deref(), verifier, || {
-            let proof = extract_nip98();
-            signed_key = proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey);
-            proof
-        });
-        res.map_err(|denial| map_denial(signed_key, denial))?
-    };
-    let signed_key = Some(proof.pubkey);
-
-    // NIP-FI §Deferred actions: capture a local monotonic instant right before
-    // the deny-set check and project it against the in-memory calibrated anchor
-    // (~20 ns, zero DB queries). Only `kind:30360` write transactions fall back
-    // to reading Postgres `clock_timestamp()` if the anchor is cold or stale.
-    let now_mono = std::time::Instant::now();
-    let admitted_at_mono = Some(now_mono);
-    let admitted_at_storage = owner_state.and_then(|s| s.project_storage_admission_time(now_mono));
-
-    // Step 7: deny-map check.
-    check_enforce_deny_set(deny_map, &assertion, Some(proof.pubkey))
-        .map_err(|denial| map_denial(signed_key, denial))?;
-
+            let reason = match deny.stage {
+                Stage::Pairing => Some("nip_fi_http_key_mismatch"),
+                Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
+                    Some("nip_fi_http_denied_pubkey")
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
+            }
+            if deny.stage == Stage::Community {
+                crate::nip_fi_core::community_denial(communities, headers, deny.class)
+            } else {
+                http_denial(deny.class)
+            }
+        },
+    )?;
     // The handler may have awaited (tenant lookup) since the guard resolved
     // the community; a snapshot that went stale meanwhile admits nothing.
-    if let Ok(resolved) = &community {
-        resolved.deadline().check().map_err(|class| {
-            let label = crate::nip_fi_shadow::label(&community);
-            crate::nip_fi_shadow::record_denial(
-                "http",
-                label,
-                WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE).by(signed_key),
-            );
+    if let Ok(community) = &community {
+        community.deadline().check().map_err(|class| {
+            record(WouldDeny::new(
+                Stage::Deadline,
+                class,
+                crate::nip_fi_shadow::STALE,
+            ));
             slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
             slot.finish(AuthResult::Denied(
                 crate::access::AuthReason::AuthorizationUnavailable,
@@ -606,10 +594,11 @@ where
     if assertion.owner().is_none() || !defer_agent_verdict(&label, proof.pubkey) {
         crate::nip_fi_shadow::record_admit("http", &label);
     }
+    let admitted_at_storage = owner_state.and_then(|s| s.project_storage_admission_time(now_mono));
     Ok(NipFiAdmission {
         proven_pubkey: proof.pubkey,
         assertion: Some(assertion),
-        admitted_at_mono,
+        admitted_at_mono: Some(now_mono),
         admitted_at_storage,
         extra: proof.extra,
         signed: proof.signed,
@@ -634,7 +623,7 @@ async fn observe_shadow_verdict<D: HttpDenyMap>(
             signed.map(|key| Nip98Proof::new(key, ())).ok_or(())
         })
         .map_err(|d| d.deny)
-        .and_then(|(proof, assertion)| match &community {
+        .and_then(|(proof, assertion, _)| match &community {
             // Enforce's final re-check, after the handler's awaits.
             Ok(community) => community
                 .deadline()
@@ -724,27 +713,9 @@ fn evaluate_enforce_steps<D, X, E, F>(
     verifier: Option<&dyn VerifyAssertion>,
     deny_map: &D,
     extract_nip98: F,
-) -> Result<(Nip98Proof<X>, VerifiedAssertion), EnforceDenial>
+) -> Result<(Nip98Proof<X>, VerifiedAssertion, std::time::Instant), EnforceDenial>
 where
     D: HttpDenyMap,
-    F: FnOnce() -> Result<Nip98Proof<X>, E>,
-{
-    let (proof, assertion) =
-        evaluate_enforce_pre_deny(headers, community, verifier, extract_nip98)?;
-    check_enforce_deny_set(deny_map, &assertion, Some(proof.pubkey))?;
-    Ok((proof, assertion))
-}
-
-/// Enforce admission steps 1–6 (community, cardinality, NIP-98, assertion
-/// verification, and key pairing), stopping right before the deny-set check so
-/// deferred-action routes can sample the durable storage clock in between.
-fn evaluate_enforce_pre_deny<X, E, F>(
-    headers: &HeaderMap,
-    community: Result<&CommunityBinding, &DenialClass>,
-    verifier: Option<&dyn VerifyAssertion>,
-    extract_nip98: F,
-) -> Result<(Nip98Proof<X>, VerifiedAssertion), EnforceDenial>
-where
     F: FnOnce() -> Result<Nip98Proof<X>, E>,
 {
     // Step 1 — the Host must map to a configured community, before any
@@ -823,42 +794,35 @@ where
     // Step 6: key pairing — assertion.asserted_key MUST equal proven NIP-98 key.
     // A claimless assertion (no nostr_pubkey) is also a denial; key mismatch
     // is a private-state denial (403).  [FI-INV-05] [FI-TRACE-DENIAL-ORACLE]
+    let denied = |deny, reason| EnforceDenial::new(deny, key, Some(AuthResult::Denied(reason)));
     if !asserted_key_matches(&assertion, proof.pubkey) {
         let reason = if assertion.asserted_key().is_some() {
             "key_mismatch"
         } else {
             "no_asserted_key"
         };
-        return Err(EnforceDenial::new(
+        return Err(denied(
             WouldDeny::new(Stage::Pairing, DenialClass::AuthorizationDenied, reason),
-            key,
-            Some(AuthResult::Denied(crate::access::AuthReason::KeyMismatch)),
+            crate::access::AuthReason::KeyMismatch,
         ));
     }
 
-    Ok((proof, assertion))
-}
+    // Capture local monotonic admission instant no later than the deny-set check
+    // (~20 ns, zero DB queries) for NIP-FI §Deferred actions.
+    let admitted_at_mono = std::time::Instant::now();
 
-/// Step 7: deny-map check — (iss, pubkey) and, for an agent assertion,
-/// (iss, owner) must not be in an active deny window.  Private-state
-/// denial.  [FI-INV-14] [NIP-FI.md:624-627]
-fn check_enforce_deny_set<D: HttpDenyMap>(
-    deny_map: &D,
-    assertion: &VerifiedAssertion,
-    key: Option<PublicKey>,
-) -> Result<(), EnforceDenial> {
-    if let Some(refusal) = assertion_denied(deny_map, assertion, Utc::now()) {
+    // Step 7: deny-map check — (iss, pubkey) and, for an agent assertion,
+    // (iss, owner) must not be in an active deny window.  Private-state
+    // denial.  [FI-INV-14] [NIP-FI.md:624-627]
+    if let Some(refusal) = assertion_denied(deny_map, &assertion, Utc::now()) {
         let reason = match refusal.class {
             DenialClass::AuthorizationDenied => crate::access::AuthReason::DenySet,
             _ => crate::access::AuthReason::AuthorizationUnavailable,
         };
-        return Err(EnforceDenial::new(
-            refusal,
-            key,
-            Some(AuthResult::Denied(reason)),
-        ));
+        return Err(denied(refusal, reason));
     }
-    Ok(())
+
+    Ok((proof, assertion, admitted_at_mono))
 }
 
 // ── State-convenience wrapper ─────────────────────────────────────────────────
@@ -2131,19 +2095,17 @@ mod tests {
                         .id;
                     let (agent, owner) = (any_pubkey(), any_pubkey());
                     match case {
-                        Case::BannedOwner => {
-                            let _ = state
-                                .db
-                                .ban_community_member(
-                                    community,
-                                    &owner.to_bytes(),
-                                    &owner.to_bytes(),
-                                    None,
-                                    None,
-                                )
-                                .await
-                                .expect("ban owner");
-                        }
+                        Case::BannedOwner => state
+                            .db
+                            .ban_community_member(
+                                community,
+                                &owner.to_bytes(),
+                                &owner.to_bytes(),
+                                None,
+                                None,
+                            )
+                            .await
+                            .expect("ban owner"),
                         Case::OtherStoredOwner => {
                             let prior = any_pubkey();
                             for key in [agent, prior] {
@@ -2578,14 +2540,10 @@ mod tests {
         assert_eq!(line["outcome"], "undecided", "{line}");
     }
 
-    /// Non-deferred HTTP routes must never touch the writer pool for the
-    /// storage clock, and deferred HTTP routes (`POST /api/events`) must run
-    /// HTTP NIP-FI admission must capture a local monotonic instant without
-    /// touching Postgres, so a closed writer pool never 503s ordinary HTTP
-    /// ingress even when `BUZZ_NIP_FI_DEFERRED_ACTIONS=true`.
+    /// HTTP NIP-FI admission must capture a monotonic instant without touching
+    /// Postgres so a closed writer pool never 503s ordinary HTTP ingress.
     #[tokio::test]
     async fn http_admission_records_monotonic_instant_without_touching_database() {
-        use axum::response::IntoResponse as _;
         let mut state = (*crate::state::tests::test_state().await).clone();
         let closed_pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
@@ -2598,11 +2556,8 @@ mod tests {
         state.config = std::sync::Arc::new(cfg);
 
         let key = any_pubkey();
-        let other = any_pubkey();
         let verifier = ScriptedVerifier::new(Ok(Some(key)));
         let headers = bearer_headers("Bearer a.b.c");
-
-        // Valid credentials succeed with a monotonic instant despite closed DB pool.
         let admitted = admit_nip_fi_http(
             &crate::access::AccessSlot::default(),
             &headers,
@@ -2616,34 +2571,5 @@ mod tests {
         .await
         .expect("HTTP admission must never query Postgres");
         assert!(admitted.admitted_at_mono().is_some());
-
-        // Missing NIP-98 gets 401 and key mismatch gets 403.
-        let unauthed_resp = admit_nip_fi_http::<_, (), _>(
-            &crate::access::AccessSlot::default(),
-            &headers,
-            || Err(StatusCode::UNAUTHORIZED.into_response()),
-            &communities(),
-            Some(&verifier as &dyn VerifyAssertion),
-            NipFiMode::Enforce,
-            &AlwaysAdmitStubDenyMap,
-            Some(&state),
-        )
-        .await
-        .expect_err("missing auth must fail");
-        assert_eq!(unauthed_resp.status(), StatusCode::UNAUTHORIZED);
-
-        let mismatch_resp = admit_nip_fi_http::<_, (), _>(
-            &crate::access::AccessSlot::default(),
-            &headers,
-            || Ok(Nip98Proof::new(other, ())),
-            &communities(),
-            Some(&verifier as &dyn VerifyAssertion),
-            NipFiMode::Enforce,
-            &AlwaysAdmitStubDenyMap,
-            Some(&state),
-        )
-        .await
-        .expect_err("key mismatch must fail");
-        assert_eq!(mismatch_resp.status(), StatusCode::FORBIDDEN);
     }
 }

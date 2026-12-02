@@ -189,7 +189,7 @@ async fn handle_ban(
     .await
     .map_err(authz_denial)?;
 
-    let cancelled_schedules = state
+    state
         .db
         .ban_community_member(
             tenant.community(),
@@ -200,9 +200,7 @@ async fn handle_ban(
         )
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
-    if cancelled_schedules > 0 {
-        state.notify_scheduled_send_wake(0);
-    }
+    state.notify_scheduled_send_wake();
     state.invalidate_restrictions(tenant);
 
     // Live enforcement: close open sessions for the banned principal now —

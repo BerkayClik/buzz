@@ -1368,12 +1368,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // NIP-SL: release due schedules and publish cancellation statuses only when
     // this process meets Send Later's process-level prerequisites (configured
-    // NIP-11 self key and NIP-FI deferred actions when NIP-FI evaluates). The
-    // Redis wake subscriber is spawned inside `scheduled_release::run` only
-    // while holding `SessionLeader`, so standby pods open zero extra Redis
-    // connections. When NIP-FI deferred actions are enabled, also keep a
-    // per-process storage-clock calibration anchor refreshed every 60 s so
-    // session admission times stay frozen (<= 70 ms bias) as sessions age.
+    // NIP-11 self key and NIP-FI deferred actions when NIP-FI evaluates). When
+    // NIP-FI deferred actions are enabled, also keep a per-process storage-clock
+    // calibration anchor refreshed every 60 s so session admission times stay
+    // frozen (<= 70 ms bias) as sessions age.
     if state.config.nip_fi.mode.evaluates() && state.config.nip_fi.deferred_actions_enabled {
         state.refresh_storage_clock_anchor().await;
         let cal_state = Arc::clone(&state);

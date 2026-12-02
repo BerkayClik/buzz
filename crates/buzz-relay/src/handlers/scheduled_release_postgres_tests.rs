@@ -881,7 +881,7 @@ async fn deferred_actions_off_blocks_release_while_nip_fi_evaluates() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
+async fn leader_poll_wakes_on_nudge_and_fails_over_to_standby() {
     use std::time::Duration;
 
     use super::scheduled_release::run_leader_loop;
@@ -906,7 +906,7 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
     standby_state.scheduled_release_cancel = tokio_util::sync::CancellationToken::new();
     let standby_state = Arc::new(standby_state);
 
-    // Start the first replica with a 60s backstop and a short 100ms follower check.
+    // Start the first replica with a long 60s poll and a short 100ms follower check.
     let first = tokio::spawn(run_leader_loop(
         Arc::clone(&first_state),
         lock_key,
@@ -941,10 +941,10 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
         Duration::from_millis(100),
     ));
 
-    // While the leader is sleeping on its 60s backstop, submit a schedule due
-    // in 1s. `scheduled_send::accept` fires `notify_scheduled_send_wake`, so
-    // the leader must deliver well before the 60s backstop.
-    let due1 = chrono::Utc::now().timestamp() + 1;
+    // While the leader is sleeping on its 60s poll, submit a "send now" schedule.
+    // `scheduled_send::accept` fires `notify_scheduled_send_wake`, so the leader
+    // must deliver well before the 60s poll.
+    let due1 = chrono::Utc::now().timestamp();
     let msg1 = note(&b, b.channel, due1, "woken by nudge", &[]);
     let addr1 = schedule(&b, &msg1).await;
 
@@ -952,7 +952,7 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
     while outcome(&b, &addr1).await != sent(&msg1) {
         assert!(
             tokio::time::Instant::now() < deliver1_deadline,
-            "leader must wake on nudge well before 60s backstop; got {:?}",
+            "leader must wake on nudge well before 60s poll; got {:?}",
             outcome(&b, &addr1).await
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -966,7 +966,7 @@ async fn leader_horizon_sleep_wakes_on_nudge_and_fails_over_to_standby() {
         .expect("leader must resign promptly on begin_shutdown()")
         .expect("leader task must exit cleanly");
 
-    let due2 = chrono::Utc::now().timestamp() + 1;
+    let due2 = chrono::Utc::now().timestamp();
     let msg2 = note(&b, b.channel, due2, "delivered after failover", &[]);
     let addr2 = schedule(&b, &msg2).await;
 

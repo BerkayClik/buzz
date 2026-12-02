@@ -607,6 +607,10 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
         encode(&header, &claims, &signing).expect("encode jwt")
     };
 
+    // Warm the per-process storage clock anchor so live WS + HTTP admissions
+    // exercise `StorageClockAnchor` -> `admitted_at_storage` -> `accept()` end-to-end.
+    b.f.state.refresh_storage_clock_anchor().await;
+
     // Start a real TCP server running the production axum router (`nip11_or_ws_handler` -> `handle_connection`).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
