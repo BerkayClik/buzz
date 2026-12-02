@@ -556,22 +556,36 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     }
 
     // Record scoped disconnect on iss_a for `owner` with revoke_through = cutoff.
+    // Disconnect writes only `nip_fi_disconnects` and does not touch `scheduled_sends`.
     let until_secs = now.0 + 60;
     assert_eq!(
-        f.db.record_nip_fi_disconnect_and_cancel(
+        f.db.record_nip_fi_disconnect(
             &iss_a,
             &owner_pk,
             Some(cutoff),
             until_secs,
             0,
             3600,
+            MAX_DEFERRED_HORIZON_SECS,
             1, // per-issuer capacity = 1 to test independent bound below
         )
         .await
         .expect("record disconnect"),
-        DisconnectRecordOutcome::Recorded { cancelled: 2 }
+        DisconnectRecordOutcome::Recorded
+    );
+    assert_eq!(
+        f.state(&owner, &s_exact).await,
+        "pending",
+        "disconnect itself must not touch tenant scheduled_sends tables"
     );
 
+    // Background disconnect sweep cancels fenced sends across active communities
+    // while respecting `revoke_through` and issuer isolation.
+    let swept =
+        f.db.cancel_disconnected_schedules(now.0, 100)
+            .await
+            .expect("cancel disconnected schedules");
+    assert!(swept >= 2);
     assert_eq!(f.state(&owner, &s_exact).await, "cancelled");
     assert_eq!(f.state_in(c2, &agent, &s_agent_c2).await, "cancelled");
     assert_eq!(f.state(&owner, &s_half).await, "pending");
@@ -634,16 +648,34 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     // Per-issuer capacity = 1: iss_a rejects a second target while iss_b succeeds independently.
     let other_pk = other_user.public_key().to_bytes();
     assert_eq!(
-        f.db.record_nip_fi_disconnect_and_cancel(&iss_a, &other_pk, None, until_secs, 0, 3600, 1)
-            .await
-            .expect("capacity check"),
+        f.db.record_nip_fi_disconnect(
+            &iss_a,
+            &other_pk,
+            None,
+            until_secs,
+            0,
+            3600,
+            MAX_DEFERRED_HORIZON_SECS,
+            1,
+        )
+        .await
+        .expect("capacity check"),
         DisconnectRecordOutcome::AtCapacity
     );
     assert_eq!(
-        f.db.record_nip_fi_disconnect_and_cancel(&iss_b, &other_pk, None, until_secs, 0, 3600, 1)
-            .await
-            .expect("other issuer"),
-        DisconnectRecordOutcome::Recorded { cancelled: 0 }
+        f.db.record_nip_fi_disconnect(
+            &iss_b,
+            &other_pk,
+            None,
+            until_secs,
+            0,
+            3600,
+            MAX_DEFERRED_HORIZON_SECS,
+            1,
+        )
+        .await
+        .expect("other issuer"),
+        DisconnectRecordOutcome::Recorded
     );
 
     // Concurrent disconnects for one issuer must never overshoot capacity.
@@ -656,17 +688,23 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
             Keys::generate().public_key().to_bytes(),
         );
         handles.push(tokio::spawn(async move {
-            db.record_nip_fi_disconnect_and_cancel(&iss, &pk, None, until_secs, 0, 3600, 2)
-                .await
-                .expect("record disconnect")
+            db.record_nip_fi_disconnect(
+                &iss,
+                &pk,
+                None,
+                until_secs,
+                0,
+                3600,
+                MAX_DEFERRED_HORIZON_SECS,
+                2,
+            )
+            .await
+            .expect("record disconnect")
         }));
     }
     let mut recorded = 0usize;
     for h in handles {
-        if matches!(
-            h.await.expect("join"),
-            DisconnectRecordOutcome::Recorded { .. }
-        ) {
+        if h.await.expect("join") == DisconnectRecordOutcome::Recorded {
             recorded += 1;
         }
     }
@@ -877,32 +915,36 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     crate::test_support::set_deletion_state(f.db.pool(), *fenced.as_uuid(), "quiescing").await;
     crate::test_support::set_deletion_state(f.db.pool(), *tombstoned.as_uuid(), "tombstone").await;
 
-    // Disconnect commits immediately: active community is cancelled, global
-    // disconnect record is persisted, and fenced/tombstoned communities do not
-    // block user revocation.
+    // Disconnect commits immediately into `nip_fi_disconnects` without touching
+    // tenant communities (fenced or active). Then the single-leader disconnect
+    // sweep cancels active communities and skips fenced/tombstoned ones.
     let outcome =
-        f.db.record_nip_fi_disconnect_and_cancel(
+        f.db.record_nip_fi_disconnect(
             &issuer,
             &author_bytes,
             None,
             now.0 - 1, // past `until` so a fresh reconnect after `recorded_at` is allowed
             0,
             3600,
+            MAX_DEFERRED_HORIZON_SECS,
             100,
         )
         .await
         .expect("disconnect must commit even when one community is write-fenced");
-    assert_eq!(outcome, DisconnectRecordOutcome::Recorded { cancelled: 1 });
+    assert_eq!(outcome, DisconnectRecordOutcome::Recorded);
+
+    f.db.cancel_disconnected_schedules(now.0, 100)
+        .await
+        .expect("sweep disconnected schedules");
     assert_eq!(
         f.state_in(f.community, &author, &s_active).await,
         "cancelled"
     );
     assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "pending");
 
-    // The disconnect record's retention must extend past the skipped fenced
-    // send's release window (`T + 900`), NOT expire after `L = 3600s`. Simulate
-    // a later disconnect pruning records expired at `now + 7200`: the record
-    // must survive so the aborted community cannot later deliver `s_fenced`.
+    // The disconnect record's retention covers `L + MAX_DEFERRED_HORIZON_SECS`,
+    // surviving pruning well past `now + 7200` so an aborted community cannot
+    // later deliver `s_fenced`.
     let retain_until: i64 = sqlx::query_scalar(
         "SELECT MAX(retain_until_secs) FROM nip_fi_disconnects WHERE issuer = $1 AND target_pubkey = $2",
     )
@@ -912,10 +954,10 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     .await
     .expect("retain_until_secs");
     assert!(
-        retain_until >= T + 900,
-        "disconnect record covering skipped fenced send must be retained past T + release_window ({} < {})",
+        retain_until >= now.0 + MAX_DEFERRED_HORIZON_SECS,
+        "disconnect record must be retained across the full deferred horizon ({} < {})",
         retain_until,
-        T + 900
+        now.0 + MAX_DEFERRED_HORIZON_SECS
     );
     sqlx::query("DELETE FROM nip_fi_disconnects WHERE issuer = $1 AND retain_until_secs <= $2")
         .bind(&issuer)
@@ -1060,124 +1102,19 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     assert_eq!(f.state_in(fenced, &author, &s_fenced).await, "pending");
 }
 
-/// Falsifying regression test for `lock_nip_fi_target`:
-/// 1. Proves `store_schedule_instruction` waits on the shared per-`(issuer, target)`
-///    lock, `record_nip_fi_disconnect_and_cancel` waits on the exclusive
-///    per-`(issuer, target)` lock, AND an unrelated user on the same issuer is
-///    NOT blocked by another user's target lock.
-/// 2. Races concurrent acceptances and disconnects for the same `(issuer, author)`
-///    and asserts a schedule NEVER ends up `pending` after a disconnect commits.
+/// Concurrent accept-vs-disconnect without cross-feature locking:
+/// 1. Races concurrent `store_schedule_instruction` and `record_nip_fi_disconnect`
+///    for the same `(issuer, author)` and asserts that whether accept returned
+///    `Disconnected` or `Stored`, `mark_schedule_sent_in_transaction` refuses
+///    release with `Disconnected` and `cancel_disconnected_schedules` cancels
+///    every stored racing row.
+/// 2. Verifies monotonic back-projection stays fail-closed early when an accept
+///    experiences pool/lock delay before reaching `storage_clock_now_on`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn accept_and_disconnect_serialize_on_issuer_lock() {
+async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
     let f = fixture().await;
-    let author = Keys::generate();
-    let author_bytes = author.public_key().to_bytes();
-    let bystander = Keys::generate();
-    let issuer = format!("https://issuer-lock-{}.example", Uuid::new_v4().simple());
-    let now = f.db.storage_clock_now().await.expect("clock");
 
-    // 1a. Exclusive per-target lock blocks `store_schedule_instruction` for
-    //     that target, while an unrelated user on the same issuer proceeds freely.
-    {
-        let mut hold_tx = f.db.pool().begin().await.expect("begin hold tx");
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(\
-                 hashtextextended('buzz_nip_fi_deferred:' || $1 || ':' || encode($2, 'hex'), 0))",
-        )
-        .bind(&issuer)
-        .bind(author_bytes.as_slice())
-        .execute(&mut *hold_tx)
-        .await
-        .expect("hold exclusive target lock");
-
-        // Unrelated user on the SAME issuer must not block!
-        let bystander_sched = schedule_id();
-        let (_, bystander_outcome) = store_gen1(
-            &f.db,
-            f.community,
-            &bystander,
-            &bystander_sched,
-            ACTIVE,
-            Some(fi_ctx(&issuer, (now.0 - 10, 0), now, None)),
-            T,
-        )
-        .await;
-        assert_eq!(bystander_outcome, InstructionOutcome::Stored);
-
-        let (db, community, author_c, sched, iss) = (
-            f.db.clone(),
-            f.community,
-            author.clone(),
-            schedule_id(),
-            issuer.clone(),
-        );
-        let mut accept_fut = Box::pin(async move {
-            store_gen1(
-                &db,
-                community,
-                &author_c,
-                &sched,
-                ACTIVE,
-                Some(fi_ctx(&iss, (now.0 - 10, 0), now, None)),
-                T,
-            )
-            .await
-            .1
-        });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(120), &mut accept_fut)
-                .await
-                .is_err(),
-            "store_schedule_instruction must block while exclusive target lock is held"
-        );
-        hold_tx.commit().await.expect("release exclusive lock");
-        assert_eq!(accept_fut.await, InstructionOutcome::Stored);
-    }
-
-    // 1b. Shared per-target lock blocks `record_nip_fi_disconnect_and_cancel`.
-    {
-        let mut hold_tx = f.db.pool().begin().await.expect("begin shared hold tx");
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock_shared(\
-                 hashtextextended('buzz_nip_fi_deferred:' || $1 || ':' || encode($2, 'hex'), 0))",
-        )
-        .bind(&issuer)
-        .bind(author_bytes.as_slice())
-        .execute(&mut *hold_tx)
-        .await
-        .expect("hold shared target lock");
-
-        let db = f.db.clone();
-        let iss = issuer.clone();
-        let mut disc_fut = Box::pin(async move {
-            db.record_nip_fi_disconnect_and_cancel(
-                &iss,
-                &author_bytes,
-                None,
-                now.0 + 3600,
-                0,
-                3600,
-                100,
-            )
-            .await
-        });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(120), &mut disc_fut)
-                .await
-                .is_err(),
-            "record_nip_fi_disconnect_and_cancel must block while shared issuer lock is held"
-        );
-        hold_tx.commit().await.expect("release shared lock");
-        assert!(matches!(
-            disc_fut.await.expect("disconnect after unlock"),
-            DisconnectRecordOutcome::Recorded { cancelled: 1 }
-        ));
-    }
-
-    // 2. Concurrent accept-vs-disconnect race across distinct keys: either
-    //    accept commits first and disconnect cancels it, or disconnect commits
-    //    first and accept returns Disconnected. A pending row must never survive.
     for _ in 0..8 {
         let racer = Keys::generate();
         let racer_bytes = racer.public_key().to_bytes();
@@ -1187,30 +1124,59 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
         let nip_fi = Some(fi_ctx(&race_issuer, (t0.0 - 10, 0), t0, None));
         let ((_, accept_outcome), disc_res) = tokio::join!(
             store_gen1(&f.db, f.community, &racer, &sched, ACTIVE, nip_fi, T),
-            f.db.record_nip_fi_disconnect_and_cancel(
+            f.db.record_nip_fi_disconnect(
                 &race_issuer,
                 &racer_bytes,
                 None,
                 t0.0 - 1, // past `until`, so fencing relies strictly on `T0 <= recorded_at`
                 0,
                 3600,
+                MAX_DEFERRED_HORIZON_SECS,
                 100,
             )
         );
-        let disc_outcome = disc_res.expect("race disconnect");
+        assert_eq!(
+            disc_res.expect("race disconnect"),
+            DisconnectRecordOutcome::Recorded
+        );
         match accept_outcome {
             InstructionOutcome::Stored => {
+                // Release-time check MUST refuse with `Disconnected` even before
+                // the background sweep runs.
+                let mut tx =
+                    f.db.begin_event_write_transaction(f.community)
+                        .await
+                        .expect("begin tx");
+                let pending = PendingSchedule {
+                    author: &racer_bytes,
+                    schedule_id: &sched,
+                    generation: 1,
+                };
+                let due_fi = DueNipFi {
+                    issuer: &race_issuer,
+                    iat_secs: t0.0 - 10,
+                    iat_nanos: 0,
+                    admitted_at_secs: t0.0,
+                    admitted_at_nanos: t0.1,
+                    owner: None,
+                };
+                let st = status_event(&Keys::generate(), &racer, &sched);
                 assert_eq!(
-                    disc_outcome,
-                    DisconnectRecordOutcome::Recorded { cancelled: 1 }
+                    mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T)
+                        .await
+                        .expect("mark sent"),
+                    MarkSentOutcome::Disconnected,
+                    "racing stored send must never release after disconnect"
                 );
+                drop(tx);
+
+                // Background sweep cancels it cleanly.
+                f.db.cancel_disconnected_schedules(t0.0, 100)
+                    .await
+                    .expect("sweep racing send");
                 assert_eq!(f.state(&racer, &sched).await, "cancelled");
             }
             InstructionOutcome::Disconnected => {
-                assert_eq!(
-                    disc_outcome,
-                    DisconnectRecordOutcome::Recorded { cancelled: 0 }
-                );
                 assert!(f
                     .db
                     .schedule_head(f.community, &racer_bytes, &sched)
@@ -1222,11 +1188,9 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
         }
     }
 
-    // 3. Monotonic back-projection under lock contention: a session admitted
-    //    BEFORE a past-`until` disconnect whose accept blocks on the exclusive
-    //    target lock for >100 ms must sample `.elapsed()` AFTER the lock wait
-    //    (at `storage_clock_now_on`) so lock wait never biases `T0` late past
-    //    `recorded_at`.
+    // Monotonic back-projection after delay: a session admitted BEFORE a
+    // past-`until` disconnect whose accept is delayed >100 ms still reconstructs
+    // `T0 <= recorded_at` and is rejected as `Disconnected`.
     {
         let delayed_author = Keys::generate();
         let delayed_bytes = delayed_author.public_key().to_bytes();
@@ -1234,136 +1198,38 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
         let admitted_mono = std::time::Instant::now();
         let now_before = f.db.storage_clock_now().await.expect("clock");
 
-        // Hold the exclusive target lock for 120 ms, commit a past-`until`
-        // disconnect midway, and start `store_schedule_instruction` while
-        // blocked so the accept waits well over the 10 ms base floor.
-        let mut blocker = f.db.pool().begin().await.expect("blocker tx");
-        lock_nip_fi_target(&mut blocker, &delayed_issuer, &delayed_bytes, true)
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            f.db.record_nip_fi_disconnect(
+                &delayed_issuer,
+                &delayed_bytes,
+                None,
+                now_before.0 - 1,
+                0,
+                3600,
+                MAX_DEFERRED_HORIZON_SECS,
+                100,
+            )
             .await
-            .expect("exclusive target lock");
+            .expect("record disconnect"),
+            DisconnectRecordOutcome::Recorded
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         let sched = schedule_id();
-        let db_accept = f.db.clone();
-        let comm = f.community;
-        let iss_accept = delayed_issuer.clone();
-        let author_clone = delayed_author.clone();
-        let mut accept_fut = Box::pin(async move {
-            let fi = Some(NipFiAdmissionContext {
-                issuer: &iss_accept,
-                iat_secs: now_before.0 - 10,
-                iat_nanos: 0,
-                admission: NipFiAdmissionTime::Monotonic(admitted_mono),
-                admission_owner: None,
-            });
-            store_gen1(&db_accept, comm, &author_clone, &sched, ACTIVE, fi, T).await
+        let fi = Some(NipFiAdmissionContext {
+            issuer: &delayed_issuer,
+            iat_secs: now_before.0 - 10,
+            iat_nanos: 0,
+            admission: NipFiAdmissionTime::Monotonic(admitted_mono),
+            admission_owner: None,
         });
-
-        // Confirm accept is blocked on the lock for 120 ms, then record the
-        // past-`until` disconnect right inside `blocker` (after `admitted_mono`)
-        // and release the lock.
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(120), &mut accept_fut)
-                .await
-                .is_err(),
-            "accept must wait behind exclusive target lock"
-        );
-        let (rec_secs, rec_nanos) = storage_clock_now_on(&mut blocker).await.expect("rec clock");
-        sqlx::query(
-            "INSERT INTO nip_fi_disconnects \
-             (issuer, target_pubkey, revoke_through, recorded_at_secs, recorded_at_nanos, \
-              until_secs, until_nanos, retain_until_secs) \
-             VALUES ($1, $2, NULL, $3, $4, $5, 0, $6)",
-        )
-        .bind(&delayed_issuer)
-        .bind(delayed_bytes.as_slice())
-        .bind(rec_secs)
-        .bind(rec_nanos)
-        .bind(now_before.0 - 1)
-        .bind(rec_secs + 3600)
-        .execute(&mut *blocker)
-        .await
-        .expect("insert disconnect");
-        blocker.commit().await.expect("release exclusive lock");
-
-        let (_, delayed_outcome) = accept_fut.await;
+        let (_, delayed_outcome) =
+            store_gen1(&f.db, f.community, &delayed_author, &sched, ACTIVE, fi, T).await;
         assert_eq!(
             delayed_outcome,
             InstructionOutcome::Disconnected,
-            "lock-delayed monotonic accept admitted before disconnect must still be fenced"
+            "delayed monotonic accept admitted before disconnect must still be fenced"
         );
     }
-}
-
-/// Operator rollback withdrawal (`withdraw_all_pending_schedules`): cancels all
-/// pending sends across active communities as `cancelled`/`withdrawn`, erases
-/// their instructions, and reports `remaining_pending > 0` while a reversibly
-/// fenced community still holds pending sends.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn withdraw_all_pending_schedules_cancels_as_withdrawn_and_flags_fenced() {
-    let (pool, _scratch) =
-        crate::test_support::ScratchDb::migrated(&crate::test_support::database_url(), "sched_wd")
-            .await;
-    let db = Db::from_pool(pool);
-    let c1 = new_community(&db, "sched-w1").await;
-    let c2 = new_community(&db, "sched-w2").await;
-    let fenced = new_community(&db, "sched-wf").await;
-    let tombstoned = new_community(&db, "sched-wt").await;
-
-    let author = Keys::generate();
-    let (s1, s2, sf, st) = (schedule_id(), schedule_id(), schedule_id(), schedule_id());
-    let mut stored_events = Vec::new();
-    for (community, sched) in [(c1, &s1), (c2, &s2), (fenced, &sf), (tombstoned, &st)] {
-        let (ev, outcome) = store_gen1(&db, community, &author, sched, ACTIVE, None, T).await;
-        assert_eq!(outcome, InstructionOutcome::Stored);
-        stored_events.push((community, ev));
-    }
-
-    crate::test_support::set_deletion_state(db.pool(), *fenced.as_uuid(), "quiescing").await;
-    crate::test_support::set_deletion_state(db.pool(), *tombstoned.as_uuid(), "tombstone").await;
-
-    let report = db
-        .withdraw_all_pending_schedules(T + 10)
-        .await
-        .expect("withdraw");
-    assert_eq!(report.cancelled, 2);
-    assert_eq!(report.communities, 2);
-    assert_eq!(
-        report.remaining_pending, 1,
-        "only the reversibly fenced community pending send must be counted (not tombstoned)"
-    );
-    assert_eq!(report.awaiting_status, 2);
-    assert_eq!(head_state(&db, c1, &author, &s1).await, "cancelled");
-    assert_eq!(head_state(&db, c2, &author, &s2).await, "cancelled");
-    assert_eq!(head_state(&db, fenced, &author, &sf).await, "pending");
-    let instruction_present: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE community_id = $1 AND id = $2)",
-    )
-    .bind(c1.as_uuid())
-    .bind(stored_events[0].1.id.as_bytes().as_slice())
-    .fetch_one(db.pool())
-    .await
-    .expect("check erased instruction");
-    assert!(
-        !instruction_present,
-        "withdrawn instruction event must be erased"
-    );
-
-    let waiting = db
-        .schedules_awaiting_status(T + 10, 50)
-        .await
-        .expect("awaiting");
-    assert_eq!(waiting.len(), 2);
-    assert!(waiting.iter().all(|r| r.reason == "withdrawn"));
-
-    // Abort fence and withdraw again: remaining row is withdrawn too.
-    crate::test_support::set_deletion_state(db.pool(), *fenced.as_uuid(), "active").await;
-    let second = db
-        .withdraw_all_pending_schedules(T + 20)
-        .await
-        .expect("second withdraw");
-    assert_eq!(second.cancelled, 1);
-    assert_eq!(second.communities, 1);
-    assert_eq!(second.remaining_pending, 0);
-    assert_eq!(second.awaiting_status, 3);
 }

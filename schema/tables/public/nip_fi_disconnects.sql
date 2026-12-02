@@ -2,7 +2,7 @@
 -- owned by a community: one disconnect covers every community of its issuer.
 -- Multiple scoped records (distinct `revoke_through` / `recorded_at` / `until`)
 -- may coexist for one `(issuer, target_pubkey)` until pruned past
--- `retain_until_secs = max(recorded_at, until) + max_connection_lifetime`.
+-- `retain_until_secs = max(recorded_at, until) + max_connection_lifetime + max_deferred_horizon`.
 CREATE TABLE nip_fi_disconnects (
     id BIGSERIAL PRIMARY KEY,
     issuer TEXT NOT NULL,

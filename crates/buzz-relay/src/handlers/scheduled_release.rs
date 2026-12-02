@@ -387,6 +387,12 @@ pub(crate) async fn run_pass(
     clock: &(dyn Fn() -> i64 + Sync),
     retention: bool,
 ) -> Result<PassOutcome, DbError> {
+    // Cancel pending sends fenced by durable NIP-FI disconnect records first
+    // (one community per admitted transaction) so their cancellation statuses
+    // publish in the same tick ahead of due releases.
+    if state.config.nip_fi.mode.evaluates() && !state.scheduled_release_cancel.is_cancelled() {
+        cancel_disconnected_pass(state, clock()).await?;
+    }
     // Publish pre-existing cancellation statuses ahead of due releases so
     // cancellations do not wait behind a large burst of releases. If any
     // releases ran, sweep once more so newly discovered cancellations (e.g.
@@ -443,6 +449,22 @@ enum ReleaseOutcome {
     DeferredClaimed,
     /// Hit a transient error without setting `claimed_until`; leader backs off.
     UnclaimedError,
+}
+
+/// Bounded sweep cancelling pending schedules fenced by durable NIP-FI
+/// disconnect records, one active community per admitted transaction.
+async fn cancel_disconnected_pass(state: &Arc<AppState>, now: i64) -> Result<(), DbError> {
+    const MAX_DISCONNECT_SWEEP_BATCHES: usize = 20;
+    for _ in 0..MAX_DISCONNECT_SWEEP_BATCHES {
+        if state.scheduled_release_cancel.is_cancelled() {
+            break;
+        }
+        let cancelled = state.db.cancel_disconnected_schedules(now, PAGE).await?;
+        if (cancelled as i64) < PAGE {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn release_due_pass(

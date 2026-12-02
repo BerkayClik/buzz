@@ -526,19 +526,15 @@ cluster-wide application.
 A **deferred action** is something a relay accepts from an admitted session or
 request and carries out later, when the acting key may have no session at all.
 A pending send (NIP-SL) is one.  Closing sessions and denying admission do not
-stop it.  So a relay with deferred actions also records each disconnect in the
-durable storage that holds those actions, which all of its processes share.
-The deny set itself is unchanged.
-
-A relay that executes deferred actions MUST apply this section.  It MUST NOT
-accept a deferred action while a process that answers disconnect commands for
-the same storage does not apply it: that process would answer `200` and cancel
-nothing.  Before such a process runs again, as in a rollback, the operator
-MUST end every pending deferred action.
+stop it.  So a relay that supports deferred actions records each disconnect in
+durable storage shared across its processes, and deferred-action executors
+enforce those disconnect records.  Live disconnect handling stays independent
+of every deferred-action feature.
 
 With each deferred action it accepts, the relay MUST store the issuer, the
-owner, if any, and the verified `iat` of the admission that carried it, so that
-a disconnect command can match on them in its atomic change.
+owner, if any, the verified `iat`, and the storage-clock admission instant of
+the admission that carried it, so deferred-action acceptance, background
+cancellation, and execution can check whether any disconnect record fences it.
 
 A **disconnect record** holds a command's `iss`, `target_pubkey`, `until` and
 scope (see Deny scope), and `recorded_at`, the time the relay wrote it.  The
@@ -558,45 +554,45 @@ record **fences** an admission when all of these hold:
   it MAY record a local monotonic instant no later than the deny-set check and
   reconstruct `storage_now - elapsed - drift_margin(elapsed)` inside the
   deferred-action write transaction, sampling `elapsed` at `storage_now` (after
-  pool and lock waits) and adding a matching retention cushion to
-  `max(recorded_at, until) + L`.  The connection's lifetime is counted from the
-  admission instant.  A pending action was stored before `recorded_at`, so this
-  holds for it without a separate admission-time check unless it was skipped
-  while its community was write-fenced.  In that case, the relay MUST retain the
-  disconnect record past the skipped action's release window and check it again
-  against the stored admission time before executing the action.
+  pool and lock waits) and adding a matching retention cushion.  The
+  connection's lifetime is counted from the admission instant.
 
-When a command passes step 7 of `VerifyCommandJwt`, the relay MUST commit one
-atomic change to that storage before it closes a connection or answers `200`.
-The change:
-
-1. Writes the command's disconnect record.
-2. Cancels every pending deferred action, in every active (non-write-fenced)
-   community, whose admission the record fences.  A community currently
-   write-fenced for deletion cannot execute deferred actions while fenced; if
-   its deletion is later aborted back to active, the relay MUST re-check
-   durable disconnect records before executing any pending action stored in it
-   and cancel fenced actions instead of executing them.
-
-If the change does not commit, or would exceed a bound below, the relay MUST
-reject the command `503` and close no session.  An issuer that gets this `503`,
-or no answer, retries with a freshly signed command (new `jti`), because the
-`jti` and the deny entry of step 7 may already be recorded.  The retry is a
-command like any other and writes its own record, with its own `recorded_at`.
-A command has taken full effect only when the relay answers `200`.
+When a disconnect command passes step 7 of `VerifyCommandJwt`, the relay MUST
+close live sessions and propagate the deny entry immediately as specified
+above, regardless of deferred-action storage health.  When deferred actions are
+enabled, the relay MUST also write the command's disconnect record to durable
+storage before answering `200`.  Writing the disconnect record does not touch
+tenant deferred-action tables.  If writing the disconnect record fails or would
+exceed the per-issuer record bound below, live sessions remain closed and the
+relay MUST reject the command `503`.  An issuer that gets this `503`, or no
+answer, retries with a freshly signed command (new `jti`), because the `jti`
+and the deny entry of step 7 may already be recorded.  The retry writes its own
+record with its own `recorded_at`.  A command has taken full effect for
+deferred actions only when the relay answers `200`.
 
 The relay MUST bound the disconnect records it keeps per issuer, independently
 of the deny set bound and of other issuers.  With a maximum connection lifetime
-`L`, it MUST keep a record until `max(recorded_at, until) + L`, unless a
-record it keeps fences every admission this one fences.
+`L` and maximum deferred-action execution horizon `H` (for NIP-SL,
+`max_not_before_delta + release_window`), it MUST keep a record until at least
+`max(recorded_at, until) + L + H` (plus any drift cushion), unless a record it
+keeps fences every admission this one fences and stays retained at least as
+long.
 
-While it keeps a record, the relay MUST refuse a deferred action from an
-admission the record fences with `authorization_denied`.  Every relay process
-MUST make that decision against the durable records, in the same atomic change
-that stores the action, and MUST serialize that change against the change of
-every disconnect command whose record fences the admission.  An acceptance
-therefore either commits first, and the command cancels it, or commits second,
-and finds the record.
+Enforcement belongs to each deferred-action feature:
+
+1. On acceptance, the relay MUST check durable disconnect records against the
+   admission and refuse any fenced admission with `authorization_denied`.
+2. Before executing a deferred action, the executor MUST re-check durable
+   disconnect records inside the execution transaction against the stored
+   admission metadata and cancel any fenced action instead of executing it.
+   Because admission time and `recorded_at` share one storage clock and
+   disconnect records remain retained across `L + H`, an acceptance that races
+   a disconnect either fails at acceptance or is cancelled before execution and
+   never executes.
+3. A background worker MAY asynchronously sweep pending deferred actions
+   against durable disconnect records (one community per transaction) so
+   cancellations and user-visible statuses surface promptly before execution
+   time.
 
 A cancelled deferred action stays cancelled: a later assertion for the same key
 does not restore it.  [FI-TRACE-DEFERRED-ACTIONS]

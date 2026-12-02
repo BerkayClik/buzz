@@ -5,9 +5,9 @@
 -- it until `claimed_until`, and the others leave it alone until then.
 -- Under NIP-FI, `issuer`, `iat_secs`/`iat_nanos`, and `admitted_at_secs`/
 -- `admitted_at_nanos` record the admitting assertion and its storage-clock
--- admission instant so a disconnect command can match on them atomically
--- across all active communities, and release can re-check disconnect records
--- if a write-fenced community later aborts deletion back to active.
+-- admission instant so scheduled-send acceptance, background disconnect
+-- sweeps, and release-time enforcement can match against `nip_fi_disconnects`
+-- without coupling `POST /api/nip-fi/disconnect` to tenant tables.
 CREATE TABLE scheduled_sends (
     community_id UUID NOT NULL,
     author BYTEA NOT NULL CHECK (length(author) = 32),

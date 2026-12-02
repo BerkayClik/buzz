@@ -152,73 +152,14 @@ async fn disconnect_with_capacity(
     match result {
         Ok(cmd) => {
             let pubkey_bytes = cmd.target_pubkey.to_bytes();
-            // NIP-FI §Deferred actions: after step 7 succeeds, commit the
-            // durable disconnect record and cancel all fenced pending deferred
-            // actions across all communities BEFORE closing any connection or
-            // answering 200. Runs in both Enforce and Shadow modes (Shadow can
-            // enforce selected communities) whenever deferred actions are
-            // enabled. On failure or capacity, reject 503 and close no
-            // sessions. [FI-TRACE-DEFERRED-ACTIONS]
-            if state.config.nip_fi.deferred_actions_enabled && state.config.nip_fi.mode.evaluates()
-            {
-                let revoke_through = match cmd.scope {
-                    buzz_auth::DenyScope::WholeKey => None,
-                    buzz_auth::DenyScope::IssuedThrough(c) => Some(c),
-                };
-                match state
-                    .db
-                    .record_nip_fi_disconnect_and_cancel(
-                        &cmd.caller_iss,
-                        &pubkey_bytes,
-                        revoke_through,
-                        cmd.until.timestamp(),
-                        cmd.until.timestamp_subsec_nanos() as i32,
-                        state.config.nip_fi.max_connection_lifetime_secs as i64,
-                        deferred_disconnect_capacity,
-                    )
-                    .await
-                {
-                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded {
-                        cancelled,
-                    }) => {
-                        if cancelled > 0 {
-                            state.notify_scheduled_send_wake();
-                        }
-                    }
-                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {
-                        metrics::counter!(
-                            "buzz_nip_fi_deferred_disconnect_failures_total",
-                            "reason" => "capacity"
-                        )
-                        .increment(1);
-                        warn!("nip-fi disconnect: deferred disconnect record capacity exceeded — no sessions closed");
-                        return plain_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "disconnect not recorded\n",
-                        );
-                    }
-                    Err(e) => {
-                        metrics::counter!(
-                            "buzz_nip_fi_deferred_disconnect_failures_total",
-                            "reason" => "storage"
-                        )
-                        .increment(1);
-                        warn!(
-                            "nip-fi disconnect: failed to commit deferred disconnect record: {e}"
-                        );
-                        return plain_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "disconnect not recorded\n",
-                        );
-                    }
-                }
-            }
 
-            // ── Deny entry inserted; close sessions synchronously ─────────
+            // ── Deny entry inserted; close sessions immediately ──────────
             // Issuer-scoped: the deny entry is keyed by (caller_iss, k), so only
             // sessions admitted under caller_iss are closed. [FI-TRACE-DENY-SET]
             // Shadow keeps the deny entry but closes nothing.
-            // The command's scope, widened by any stronger active entry.
+            // Live revocation always runs immediately regardless of deferred-action
+            // storage health so a DB blip or capacity cap never leaves revoked
+            // sessions open.
             let scope = state.nip_fi_deny_map.as_ref().map_or(cmd.scope, |map| {
                 map.close_scope(
                     &cmd.caller_iss,
@@ -248,7 +189,6 @@ async fn disconnect_with_capacity(
                 debug!(closed, "nip-fi disconnect: closed sessions");
             }
             let mode = state.config.nip_fi.mode;
-            count_disconnect_event(mode, "buzz_nip_fi_disconnect_total", "admin", "accepted", 1);
             if !mode.observes_only() {
                 metrics::counter!(
                     "buzz_nip_fi_sessions_closed_total",
@@ -279,6 +219,65 @@ async fn disconnect_with_capacity(
                 });
             }
 
+            // NIP-FI §Deferred actions: persist one durable disconnect record in
+            // `nip_fi_disconnects` (operator-global, never touching tenant tables).
+            // Deferred-action executors enforce this record on accept, async sweep,
+            // and execution. On failure or capacity, live sessions are already
+            // closed; return 503 so the issuer retries until durable.
+            // [FI-TRACE-DEFERRED-ACTIONS]
+            if state.config.nip_fi.deferred_actions_enabled && state.config.nip_fi.mode.evaluates()
+            {
+                let revoke_through = match cmd.scope {
+                    buzz_auth::DenyScope::WholeKey => None,
+                    buzz_auth::DenyScope::IssuedThrough(c) => Some(c),
+                };
+                match state
+                    .db
+                    .record_nip_fi_disconnect(
+                        &cmd.caller_iss,
+                        &pubkey_bytes,
+                        revoke_through,
+                        cmd.until.timestamp(),
+                        cmd.until.timestamp_subsec_nanos() as i32,
+                        state.config.nip_fi.max_connection_lifetime_secs as i64,
+                        buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
+                        deferred_disconnect_capacity,
+                    )
+                    .await
+                {
+                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded) => {
+                        state.notify_scheduled_send_wake();
+                    }
+                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {
+                        metrics::counter!(
+                            "buzz_nip_fi_deferred_disconnect_failures_total",
+                            "reason" => "capacity"
+                        )
+                        .increment(1);
+                        warn!("nip-fi disconnect: deferred disconnect record capacity exceeded (live sessions closed)");
+                        return plain_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "disconnect not recorded\n",
+                        );
+                    }
+                    Err(e) => {
+                        metrics::counter!(
+                            "buzz_nip_fi_deferred_disconnect_failures_total",
+                            "reason" => "storage"
+                        )
+                        .increment(1);
+                        warn!(
+                            "nip-fi disconnect: failed to commit deferred disconnect record (live sessions closed): {e}"
+                        );
+                        return plain_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "disconnect not recorded\n",
+                        );
+                    }
+                }
+            }
+
+            count_disconnect_event(mode, "buzz_nip_fi_disconnect_total", "admin", "accepted", 1);
             disconnected_response()
         }
         Err(err) => {
@@ -7022,16 +7021,17 @@ return 'claimed'
         }
 
         /// HTTP `POST /api/nip-fi/disconnect` with `deferred_actions_enabled = true`:
-        /// (1) returns `200 {"disconnected": true}`, commits the `nip_fi_disconnects`
-        /// row, cancels pending sends across two communities (author + owned agent),
-        /// and closes the live session;
-        /// (2) when per-issuer disconnect capacity is reached, returns exact `503`
-        /// `"disconnect not recorded\n"` while leaving the target's live session open
-        /// and its pending send uncancelled.
+        /// (1) returns `200 {"disconnected": true}`, closes the live session
+        /// immediately (Enforce), and persists the `nip_fi_disconnects` record
+        /// without touching `scheduled_sends`; the scheduled-release worker pass
+        /// then cancels pending sends across communities (author + owned agent);
+        /// (2) when per-issuer disconnect capacity is reached, STILL closes live
+        /// sessions immediately (Enforce) while returning `503`
+        /// `"disconnect not recorded\n"` and incrementing the failure counter so
+        /// the issuer retries until durable.
         #[tokio::test]
         #[ignore = "requires Postgres"]
-        async fn deferred_disconnect_route_commits_cancels_across_communities_and_fails_closed_at_capacity(
-        ) {
+        async fn deferred_disconnect_route_closes_sessions_immediately_and_persists_record() {
             use buzz_db::scheduled_send::{
                 ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, ScheduleInstruction,
             };
@@ -7169,7 +7169,9 @@ return 'claimed'
                         super::super::disconnect_with_capacity(state, headers, body, 1).await
                     };
 
-                // (1) First disconnect succeeds: 200, cancels s1 & s2 across c1 & c2, closes conn1.
+                // (1) First disconnect succeeds: 200, closes conn1 immediately, persists
+                // `nip_fi_disconnects` without touching `scheduled_sends`; running one
+                // release-worker pass cancels s1 & s2 across c1 & c2.
                 let target_hex = target.public_key().to_hex();
                 let token1 =
                     super::mint_token(&target_hex, 120, serde_json::json!({ "iss": &issuer }));
@@ -7188,6 +7190,18 @@ return 'claimed'
                         .unwrap()
                         .unwrap()
                         .state,
+                    "pending",
+                    "disconnect route itself must not touch tenant scheduled_sends"
+                );
+                crate::handlers::scheduled_release::run_pass(&state, &|| now_secs, false)
+                    .await
+                    .expect("release worker disconnect sweep");
+                assert_eq!(
+                    db.schedule_head(c1, &target.public_key().to_bytes(), &s1)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
                     "cancelled"
                 );
                 assert_eq!(
@@ -7199,8 +7213,9 @@ return 'claimed'
                     "cancelled"
                 );
 
-                // (2) Second disconnect hits per-issuer capacity 1: 503 "disconnect not recorded\n",
-                // leaves conn2 OPEN and s3 PENDING, and increments the failure counter.
+                // (2) Second disconnect hits per-issuer capacity 1: STILL closes conn2
+                // immediately in Enforce, returns 503 "disconnect not recorded\n",
+                // leaves s3 pending until retry, and increments the failure counter.
                 let second_hex = second_target.public_key().to_hex();
                 let token2 =
                     super::mint_token(&second_hex, 120, serde_json::json!({ "iss": &issuer }));
@@ -7236,9 +7251,10 @@ return 'claimed'
                 );
                 let body2 = axum::body::to_bytes(resp2.into_body(), 1024).await.unwrap();
                 assert_eq!(&body2[..], b"disconnect not recorded\n");
-                assert!(
-                    !cancel2.is_cancelled(),
-                    "503 AtCapacity must NOT close live sessions (mode={mode:?})"
+                assert_eq!(
+                    cancel2.is_cancelled(),
+                    mode == buzz_auth::NipFiMode::Enforce,
+                    "live session revocation must NEVER be blocked by deferred disconnect 503 (mode={mode:?})"
                 );
                 assert_eq!(
                     db.schedule_head(c1, &second_target.public_key().to_bytes(), &s3)

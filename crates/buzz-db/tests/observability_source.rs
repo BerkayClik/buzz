@@ -1168,7 +1168,6 @@ fn admitted_tx_constructors(source: &str) -> Vec<(String, bool)> {
         .filter(|function| function.contains("Self {") || function.contains("AdmittedTx {"))
         .map(|function| {
             let admits = function.contains(".guard_transaction(&mut tx, community)")
-                || function.contains(".guard_transaction_classified(&mut tx, community)")
                 || function.contains(".guard_transaction_with_serving_lease(&mut tx, lease)");
             (function.to_string(), admits)
         })

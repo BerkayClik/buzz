@@ -303,10 +303,10 @@ pub struct NipFiRelayConfig {
     /// and restores disconnects accepted by shadow pods.  Enforce mode only.
     pub accept_shadow_disconnects: bool,
     /// `BUZZ_NIP_FI_DEFERRED_ACTIONS`: whether this relay applies NIP-FI
-    /// §Deferred actions (durable Postgres disconnect records, Postgres
-    /// admission clock, atomic disconnect+cancel). Defaults to `false` so
-    /// enforcing NIP-FI relays without Send Later pay no extra writer-pool
-    /// or disconnect-transaction overhead; enable together with
+    /// §Deferred actions (durable Postgres disconnect records and calibrated
+    /// storage-clock admission timestamps). Defaults to `false` so enforcing
+    /// NIP-FI relays without Send Later pay no extra writer-pool or
+    /// disconnect-record overhead; enable together with
     /// `buzz.relay.scheduled-sends.*`.
     pub deferred_actions_enabled: bool,
 }

@@ -139,11 +139,6 @@ enum Command {
         #[command(subcommand)]
         command: user_deletions::UserDeletionsCommand,
     },
-    /// Manage NIP-SL scheduled sends across all communities.
-    ScheduledSends {
-        #[command(subcommand)]
-        command: ScheduledSendsCommand,
-    },
     /// Emit missing kind:39000/39001/39002 channel discovery events, or
     /// republish only a targeted channel's kind:39002 roster.
     ///
@@ -161,19 +156,6 @@ enum Command {
         #[arg(long)]
         relay_key: Option<String>,
     },
-}
-
-#[derive(Subcommand)]
-enum ScheduledSendsCommand {
-    /// Cancel every pending scheduled send across all active communities as
-    /// `cancelled`/`withdrawn` and erase their stored instructions.
-    ///
-    /// Required by NIP-FI §Deferred actions before rolling back to a relay
-    /// release that does not enforce deferred-action disconnect cancellation.
-    /// Disable `buzz.relay.scheduled-sends.accepting` first, run this command,
-    /// and wait for `awaiting_status` to drain before rolling back. Exits
-    /// non-zero if any non-tombstoned community still holds pending sends.
-    WithdrawAll,
 }
 
 #[derive(Subcommand)]
@@ -265,40 +247,11 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
-        Command::ScheduledSends {
-            command: ScheduledSendsCommand::WithdrawAll,
-        } => cmd_withdraw_all_scheduled_sends().await,
         Command::ReconcileChannels { channel, relay_key } => {
             reconcile_channels(channel, relay_key).await?;
             Ok(0)
         }
     }
-}
-
-async fn cmd_withdraw_all_scheduled_sends() -> Result<i32> {
-    let db = connect_db().await?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| anyhow::anyhow!("system clock before unix epoch: {e}"))?
-        .as_secs() as i64;
-    let report = db.withdraw_all_pending_schedules(now).await?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "event": "scheduled_sends_withdrawn",
-            "cancelled": report.cancelled,
-            "communities": report.communities,
-            "remaining_pending": report.remaining_pending,
-            "awaiting_status": report.awaiting_status,
-        })
-    );
-    if report.remaining_pending > 0 {
-        anyhow::bail!(
-            "{} pending scheduled send(s) remain in non-active communities; finish or abort community deletion and re-run before rolling back",
-            report.remaining_pending
-        );
-    }
-    Ok(0)
 }
 
 /// One session: the worker detaches its lock-owning connection, and the
@@ -1256,17 +1209,5 @@ mod tests {
             assert_eq!(serde_json::to_value(outcome).unwrap(), name);
             assert_eq!(partition_audit_exit_code(outcome), code, "{name}");
         }
-    }
-
-    #[test]
-    fn scheduled_sends_withdraw_all_parses() {
-        let cli = Cli::try_parse_from(["buzz-admin", "scheduled-sends", "withdraw-all"])
-            .expect("scheduled-sends withdraw-all must parse");
-        assert!(matches!(
-            cli.command,
-            Command::ScheduledSends {
-                command: ScheduledSendsCommand::WithdrawAll
-            }
-        ));
     }
 }

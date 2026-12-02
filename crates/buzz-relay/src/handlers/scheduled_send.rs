@@ -18,7 +18,7 @@ use super::ingest::{DeferredActionAdmission, IngestAuth, IngestError};
 use crate::state::AppState;
 
 /// How far ahead a message may be scheduled, in seconds (120 days).
-pub(crate) const MAX_NOT_BEFORE_DELTA: i64 = 120 * 24 * 60 * 60;
+pub(crate) const MAX_NOT_BEFORE_DELTA: i64 = buzz_db::scheduled_send::MAX_NOT_BEFORE_DELTA_SECS;
 /// Pending schedules one author may have in a community, and ended instructions kept.
 pub(crate) const MAX_PENDING: i32 = 100;
 /// How long after its time a message may still be released, in seconds (15 minutes).

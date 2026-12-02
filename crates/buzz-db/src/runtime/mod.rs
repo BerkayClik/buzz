@@ -8,7 +8,6 @@ pub(crate) mod observability;
 pub(crate) mod push_enqueue;
 pub mod replica_fence;
 
-pub(crate) use admitted_tx::AdmitAttempt;
 pub use admitted_tx::AdmittedTx;
 pub use cold_start::ColdStartError;
 pub use connection_observability::{DbConnectionOutcome, DbConnectionStep};

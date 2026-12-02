@@ -743,18 +743,19 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
     assert_eq!(
         b.f.state
             .db
-            .record_nip_fi_disconnect_and_cancel(
+            .record_nip_fi_disconnect(
                 &issuer,
                 &b.author.public_key().to_bytes(),
                 None,
                 db_now_secs - 10, // `until` already in the past; `recorded_at >= T0`
                 0,
                 3600,
+                buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
                 100,
             )
             .await
             .expect("record past-until disconnect"),
-        buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded { cancelled: 1 }
+        buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded
     );
 
     let second_ev = b.active(&new_address(), 1, due, now);

@@ -84,77 +84,21 @@ struct StagedPushEvent {
     created_at: DateTime<Utc>,
 }
 
-/// Outcome of [`AdmittedTx::try_admit`].
-pub(crate) enum AdmitAttempt {
-    /// Community is active and its shared deletion lock is held on the transaction.
-    Admitted(AdmittedTx),
-    /// Community is missing or tombstoned (`deleted_at IS NOT NULL`) and can
-    /// never return to `active`.
-    MissingOrTombstoned(Transaction<'static, Postgres>),
-    /// Community is reversibly write-fenced (`quiescing` or `fenced`) and may
-    /// still abort back to `active`.
-    Fenced(Transaction<'static, Postgres>, crate::DbError),
-}
-
 impl AdmittedTx {
     /// Take the shared community admission lock on `tx` and wrap it.
     pub(crate) async fn admit(
-        tx: Transaction<'static, Postgres>,
-        store: &DeletionStore,
-        community: CommunityId,
-    ) -> Result<Self> {
-        match Self::try_admit(tx, store, community).await? {
-            AdmitAttempt::Admitted(admitted) => Ok(admitted),
-            AdmitAttempt::MissingOrTombstoned(_) => Err(crate::DbError::AccessDenied(format!(
-                "community {community} is missing or tombstoned"
-            ))),
-            AdmitAttempt::Fenced(_, err) => Err(err),
-        }
-    }
-
-    /// Take the shared community admission lock on `tx` and classify the
-    /// community's lifecycle state so the multi-community NIP-FI deferred-action
-    /// disconnect transaction (`ARCHITECTURE.md` § *Supported Writer Contract*,
-    /// `docs/nips/NIP-FI.md` § *Deferred actions*) can admit affected
-    /// communities in ascending `community_id` order, skip permanently
-    /// tombstoned/missing communities, and fail closed on reversibly fenced
-    /// (`quiescing`/`fenced`) communities.
-    pub(crate) async fn try_admit(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
         community: CommunityId,
-    ) -> Result<AdmitAttempt> {
-        match store
-            .guard_transaction_classified(&mut tx, community)
-            .await?
-        {
-            crate::store::deletion::CommunityWriteGuard::Active => {
-                Ok(AdmitAttempt::Admitted(Self {
-                    tx,
-                    community,
-                    ttl_refresh_channels: BTreeSet::new(),
-                    push_enqueue: None,
-                    push_events: Vec::new(),
-                }))
-            }
-            crate::store::deletion::CommunityWriteGuard::MissingOrTombstoned => {
-                Ok(AdmitAttempt::MissingOrTombstoned(tx))
-            }
-            crate::store::deletion::CommunityWriteGuard::Fenced(state) => Ok(AdmitAttempt::Fenced(
-                tx,
-                crate::DbError::AccessDenied(format!(
-                    "community {community} is write-fenced ({state})"
-                )),
-            )),
-        }
-    }
-
-    /// Unwrap the underlying transaction after completing per-community work
-    /// that generated no channel-TTL or push follow-ups.
-    pub(crate) fn into_transaction(self) -> Transaction<'static, Postgres> {
-        debug_assert!(self.ttl_refresh_channels.is_empty());
-        debug_assert!(self.push_events.is_empty());
-        self.tx
+    ) -> Result<Self> {
+        store.guard_transaction(&mut tx, community).await?;
+        Ok(Self {
+            tx,
+            community,
+            ttl_refresh_channels: BTreeSet::new(),
+            push_enqueue: None,
+            push_events: Vec::new(),
+        })
     }
 
     /// Validate `lease` on `tx` under the community admission lock and wrap
