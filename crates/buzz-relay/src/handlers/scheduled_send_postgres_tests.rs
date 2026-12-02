@@ -461,7 +461,8 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
     );
 
     // Without a configured NIP-11 `self` key (`relay_private_key = None`),
-    // `accept()` refuses active instructions with `restricted: send later disabled`.
+    // `accept()` refuses active instructions with `restricted: send later disabled`
+    // while still permitting empty-content cancels (NIP-SL check 8).
     let b_no_key = bench_with(|state, _| {
         let mut config = (*state.config).clone();
         config.relay_private_key = None;
@@ -473,6 +474,53 @@ async fn scheduled_send_content_cap_and_missing_storage_admission_time_fail_clos
             .submit(&b_no_key.active(&new_address(), 1, b_no_key.now + 3600, b_no_key.now))
             .await,
         Err("restricted: send later disabled".to_string())
+    );
+    assert_eq!(
+        b_no_key
+            .submit(&b_no_key.cancel(&new_address(), 2, b_no_key.now))
+            .await,
+        Err("invalid: no such send".to_string()),
+        "cancels must bypass check 8 even when relay_can_run_send_later is false"
+    );
+
+    // Warm `membership_cache` on a soft-deleted channel must return a permanent
+    // check-11 refusal (`restricted: message: channel not found`), never a
+    // transient `error:` / HTTP 500.
+    let deleted_ch = create_channel(&b.f.state, &b.f.tenant, &b.author, &[]).await;
+    assert!(b
+        .f
+        .state
+        .is_member_cached(
+            b.f.tenant.community(),
+            deleted_ch,
+            &b.author.public_key().to_bytes()
+        )
+        .await
+        .expect("warm membership cache"));
+    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
+        .bind(b.f.tenant.community().as_uuid())
+        .bind(deleted_ch)
+        .execute(b.f.state.db.pool())
+        .await
+        .expect("soft-delete channel without invalidating cache");
+    let deleted_inner = signed(
+        &b.author,
+        9,
+        b.now + 3600,
+        &[&["h", &deleted_ch.to_string()]],
+        "to deleted channel",
+    );
+    let deleted_instr = b.sealed(
+        &new_address(),
+        1,
+        b.now + 3600,
+        b.now,
+        &serde_json::to_string(&deleted_inner).expect("message json"),
+    );
+    assert_eq!(
+        b.submit(&deleted_instr).await,
+        Err("restricted: message: channel not found".to_string()),
+        "warm membership_cache on a soft-deleted channel must refuse permanently, not return error:"
     );
 
     // Fail-closed when a NIP-FI deferred admission has `admission_time: None`.

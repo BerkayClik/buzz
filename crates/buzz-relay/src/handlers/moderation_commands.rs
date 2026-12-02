@@ -200,8 +200,8 @@ async fn handle_ban(
         )
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
-    state.notify_scheduled_send_wake();
     state.invalidate_restrictions(tenant);
+    state.notify_scheduled_send_wake();
 
     // Live enforcement: close open sessions for the banned principal now —
     // this pod's sockets synchronously (fenced to this community) and every

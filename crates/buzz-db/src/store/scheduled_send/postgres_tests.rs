@@ -582,10 +582,20 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     // Background disconnect sweep cancels fenced sends across active communities
     // while respecting `revoke_through` and issuer isolation.
     let swept =
-        f.db.cancel_disconnected_schedules(now.0, 100)
+        f.db.cancel_disconnected_schedules(now.0, 0, 100)
             .await
             .expect("cancel disconnected schedules");
-    assert!(swept >= 2);
+    assert!(swept.cancelled >= 2);
+    assert!(swept.drained);
+    assert!(swept.max_id > 0);
+    // Re-sweeping with `after_id = swept.max_id` short-circuits via MAX(id).
+    let idle =
+        f.db.cancel_disconnected_schedules(now.0, swept.max_id, 100)
+            .await
+            .expect("idle disconnect sweep");
+    assert_eq!(idle.cancelled, 0);
+    assert!(idle.drained);
+    assert_eq!(idle.max_id, swept.max_id);
     assert_eq!(f.state(&owner, &s_exact).await, "cancelled");
     assert_eq!(f.state_in(c2, &agent, &s_agent_c2).await, "cancelled");
     assert_eq!(f.state(&owner, &s_half).await, "pending");
@@ -933,7 +943,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         .expect("disconnect must commit even when one community is write-fenced");
     assert_eq!(outcome, DisconnectRecordOutcome::Recorded);
 
-    f.db.cancel_disconnected_schedules(now.0, 100)
+    f.db.cancel_disconnected_schedules(now.0, 0, 100)
         .await
         .expect("sweep disconnected schedules");
     assert_eq!(
@@ -996,7 +1006,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     };
     let st = status_event(&Keys::generate(), &author, &s_fenced);
     assert_eq!(
-        mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T)
+        mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T, 300)
             .await
             .expect("mark sent recheck"),
         MarkSentOutcome::Disconnected,
@@ -1162,7 +1172,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                 };
                 let st = status_event(&Keys::generate(), &racer, &sched);
                 assert_eq!(
-                    mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T)
+                    mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T, 300)
                         .await
                         .expect("mark sent"),
                     MarkSentOutcome::Disconnected,
@@ -1171,7 +1181,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                 drop(tx);
 
                 // Background sweep cancels it cleanly.
-                f.db.cancel_disconnected_schedules(t0.0, 100)
+                f.db.cancel_disconnected_schedules(t0.0, 0, 100)
                     .await
                     .expect("sweep racing send");
                 assert_eq!(f.state(&racer, &sched).await, "cancelled");
@@ -1230,6 +1240,121 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             delayed_outcome,
             InstructionOutcome::Disconnected,
             "delayed monotonic accept admitted before disconnect must still be fenced"
+        );
+    }
+
+    // Release-vs-disconnect serialization: while an in-flight release tx holds
+    // the shared `(issuer, target)` advisory lock after passing the fence check,
+    // `record_nip_fi_disconnect` MUST block until that release tx finishes so
+    // a release can never commit after `POST /api/nip-fi/disconnect` answers 200.
+    {
+        let ser_author = Keys::generate();
+        let ser_bytes = ser_author.public_key().to_bytes();
+        let ser_issuer = format!("https://issuer-ser-{}.example", Uuid::new_v4().simple());
+        let t_adm = f.db.storage_clock_now().await.expect("clock");
+        let sched = schedule_id();
+        let fi = Some(NipFiAdmissionContext {
+            issuer: &ser_issuer,
+            iat_secs: t_adm.0 - 10,
+            iat_nanos: 0,
+            admission: NipFiAdmissionTime::Exact(t_adm.0, t_adm.1),
+            admission_owner: None,
+        });
+        let (instr_event, outcome) =
+            store_gen1(&f.db, f.community, &ser_author, &sched, ACTIVE, fi, T).await;
+        assert_eq!(outcome, InstructionOutcome::Stored);
+
+        // Window enforcement in SQL: `now > not_before + release_window` refuses release.
+        let pending = PendingSchedule {
+            author: &ser_bytes,
+            schedule_id: &sched,
+            generation: 1,
+        };
+        let due_fi = DueNipFi {
+            issuer: &ser_issuer,
+            iat_secs: t_adm.0 - 10,
+            iat_nanos: 0,
+            admitted_at_secs: t_adm.0,
+            admitted_at_nanos: t_adm.1,
+            owner: None,
+        };
+        let st_late = status_event(&Keys::generate(), &ser_author, &sched);
+        let mut late_tx =
+            f.db.begin_event_write_transaction(f.community)
+                .await
+                .expect("late tx");
+        assert_eq!(
+            mark_schedule_sent_in_transaction(
+                &mut late_tx,
+                &pending,
+                Some(due_fi),
+                &st_late,
+                T + 301,
+                300,
+            )
+            .await
+            .expect("late mark sent"),
+            MarkSentOutcome::AlreadyEnded,
+            "release past not_before + release_window must not commit as sent"
+        );
+        drop(late_tx);
+
+        // Hold an open release tx past `mark_schedule_sent_in_transaction`.
+        let st = status_event(&Keys::generate(), &ser_author, &sched);
+        let mut release_tx =
+            f.db.begin_event_write_transaction(f.community)
+                .await
+                .expect("release tx");
+        assert_eq!(
+            mark_schedule_sent_in_transaction(&mut release_tx, &pending, Some(due_fi), &st, T, 300)
+                .await
+                .expect("mark sent"),
+            MarkSentOutcome::Sent
+        );
+
+        let db_for_disc = f.db.clone();
+        let iss_for_disc = ser_issuer.clone();
+        let disc_handle = tokio::spawn(async move {
+            db_for_disc
+                .record_nip_fi_disconnect(
+                    &iss_for_disc,
+                    &ser_bytes,
+                    None,
+                    t_adm.0 + 60,
+                    0,
+                    3600,
+                    MAX_DEFERRED_HORIZON_SECS,
+                    100,
+                )
+                .await
+        });
+
+        // Disconnect must stay blocked while `release_tx` is uncommitted.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            !disc_handle.is_finished(),
+            "record_nip_fi_disconnect must serialize behind an in-flight release tx"
+        );
+
+        // Committing the release unblocks `record_nip_fi_disconnect`.
+        release_tx.commit().await.expect("commit release");
+        assert_eq!(
+            disc_handle.await.expect("join").expect("disconnect"),
+            DisconnectRecordOutcome::Recorded
+        );
+
+        // After `sent` erases the instruction (`instruction_stored = false`),
+        // resending the same instruction returns `Ended` (check 5), not `Duplicate`.
+        let head =
+            f.db.schedule_head(f.community, &ser_bytes, &sched)
+                .await
+                .expect("head")
+                .expect("head present");
+        assert!(!head.instruction_stored);
+        assert_eq!(
+            InstructionOutcome::decided_by_head(Some(&head), &instr_event, 1, true),
+            Some(InstructionOutcome::Ended),
+            "erased instruction must not report Duplicate after send ended"
         );
     }
 }

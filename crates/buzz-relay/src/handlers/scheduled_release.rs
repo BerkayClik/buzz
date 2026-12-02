@@ -81,6 +81,15 @@ pub(crate) struct Release<'a> {
     pub status: &'a Event,
     /// The end time to record, seconds.
     pub now: i64,
+    /// Latest timestamp at which this schedule may still release
+    /// (`not_before + RELEASE_WINDOW`).
+    pub max_release_at: i64,
+    /// Optional clock sampled inside the commit transaction after acquiring the
+    /// DB connection so pool/Redis waits cannot release past `max_release_at`.
+    pub clock: Option<&'a (dyn Fn() -> i64 + Sync)>,
+    /// Set when the commit-time window check aborted the release so the caller
+    /// ends the schedule as `missed`.
+    pub window_expired: AtomicBool,
 }
 
 /// Outcome of [`store`].
@@ -121,6 +130,14 @@ pub(crate) async fn store(
         .begin_event_write_transaction(tenant.community())
         .await
         .map_err(internal)?;
+    // Re-check the NIP-SL release window after acquiring the DB connection so
+    // pool, Redis, or membership waits never commit a release past
+    // `not_before + RELEASE_WINDOW`.
+    let commit_now = release.clock.map_or(release.now, |c| c());
+    if commit_now > release.max_release_at {
+        release.window_expired.store(true, Ordering::Relaxed);
+        return Ok(StoreOutcome::AlreadyEnded);
+    }
     // The message goes first, so that a release takes the channel's rows
     // before the schedule's, as a channel deletion that cancels schedules does.
     let (stored, inserted, snapshots) = match dm {
@@ -151,7 +168,8 @@ pub(crate) async fn store(
         &release.schedule,
         release.due_nip_fi,
         release.status,
-        release.now,
+        commit_now,
+        RELEASE_WINDOW,
     )
     .await
     .map_err(internal)?
@@ -280,6 +298,7 @@ pub(crate) async fn run_leader_loop(
     let wake = Arc::clone(&state.scheduled_release_wake);
     let mut leader: Option<SessionLeader> = None;
     let mut next_retention: Option<Instant> = None;
+    let mut disconnect_watermark = DisconnectSweepWatermark::default();
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
 
@@ -296,6 +315,7 @@ pub(crate) async fn run_leader_loop(
                 Ok(Some(acquired)) => {
                     info!("acquired scheduled send release leader lock");
                     leader = Some(acquired);
+                    disconnect_watermark.reset();
                     consecutive_failures = 0;
                     record_leader_gauge(true);
                 }
@@ -333,7 +353,10 @@ pub(crate) async fn run_leader_loop(
         notified.as_mut().enable();
 
         let retention = next_retention.is_none_or(|at| Instant::now() >= at);
-        match run_pass(&state, &clock, retention).await {
+        if retention {
+            disconnect_watermark.reset();
+        }
+        match run_pass_with_watermark(&state, &clock, retention, &mut disconnect_watermark).await {
             Ok(outcome) => {
                 if let Some(succeeded) = outcome.retention_succeeded {
                     let delay = if succeeded {
@@ -382,16 +405,77 @@ pub(crate) struct PassOutcome {
     retention_succeeded: Option<bool>,
 }
 
+/// Watermark tracking which `nip_fi_disconnects.id` rows the leader has
+/// already swept. Resets to `0` on leadership acquisition and on periodic
+/// retention passes so any community that recovered from write-fencing or
+/// any concurrent accept-vs-disconnect race is also reconciled.
+///
+/// To guard against out-of-order `BIGSERIAL` commits across concurrent
+/// issuers (`id = 11` committing before `id = 10`), `swept_through` only
+/// advances to a `max_id` after one full subsequent pass completes, ensuring
+/// any in-flight lower-id disconnect transaction has committed and been swept.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisconnectSweepWatermark {
+    swept_through: i64,
+    pending_max_id: Option<i64>,
+}
+
+impl DisconnectSweepWatermark {
+    pub(crate) fn after_id(&self) -> i64 {
+        self.swept_through
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.swept_through = 0;
+        self.pending_max_id = None;
+    }
+
+    pub(crate) fn record_drained(&mut self, max_id: i64) {
+        if max_id <= self.swept_through {
+            self.pending_max_id = None;
+            return;
+        }
+        match self.pending_max_id {
+            Some(prev) if max_id == prev => {
+                self.swept_through = max_id;
+                self.pending_max_id = None;
+            }
+            Some(prev) if max_id > prev => {
+                self.swept_through = prev;
+                self.pending_max_id = Some(max_id);
+            }
+            _ => {
+                self.pending_max_id = Some(max_id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn run_pass(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
     retention: bool,
 ) -> Result<PassOutcome, DbError> {
+    let mut watermark = DisconnectSweepWatermark::default();
+    run_pass_with_watermark(state, clock, retention, &mut watermark).await
+}
+
+pub(crate) async fn run_pass_with_watermark(
+    state: &Arc<AppState>,
+    clock: &(dyn Fn() -> i64 + Sync),
+    retention: bool,
+    disconnect_watermark: &mut DisconnectSweepWatermark,
+) -> Result<PassOutcome, DbError> {
     // Cancel pending sends fenced by durable NIP-FI disconnect records first
     // (one community per admitted transaction) so their cancellation statuses
-    // publish in the same tick ahead of due releases.
+    // publish in the same tick ahead of due releases. Isolated from release
+    // cadence: the sweep is an accelerator, and release-time checks still
+    // enforce the durable disconnect fence even if a sweep query fails.
     if state.config.nip_fi.mode.evaluates() && !state.scheduled_release_cancel.is_cancelled() {
-        cancel_disconnected_pass(state, clock()).await?;
+        if let Err(e) = cancel_disconnected_pass(state, clock(), disconnect_watermark).await {
+            warn!("scheduled send disconnect sweep failed (isolated from release cadence): {e}");
+        }
     }
     // Publish pre-existing cancellation statuses ahead of due releases so
     // cancellations do not wait behind a large burst of releases. If any
@@ -452,16 +536,37 @@ enum ReleaseOutcome {
 }
 
 /// Bounded sweep cancelling pending schedules fenced by durable NIP-FI
-/// disconnect records, one active community per admitted transaction.
-async fn cancel_disconnected_pass(state: &Arc<AppState>, now: i64) -> Result<(), DbError> {
+/// disconnect records newer than `watermark.after_id()`, one active community
+/// per admitted transaction.
+async fn cancel_disconnected_pass(
+    state: &Arc<AppState>,
+    now: i64,
+    watermark: &mut DisconnectSweepWatermark,
+) -> Result<(), DbError> {
     const MAX_DISCONNECT_SWEEP_BATCHES: usize = 20;
+    let after_id = watermark.after_id();
+    let mut observed_max_id: Option<i64> = None;
+    let mut drained = false;
     for _ in 0..MAX_DISCONNECT_SWEEP_BATCHES {
         if state.scheduled_release_cancel.is_cancelled() {
+            return Ok(());
+        }
+        let outcome = state
+            .db
+            .cancel_disconnected_schedules(now, after_id, PAGE)
+            .await?;
+        observed_max_id = Some(match observed_max_id {
+            Some(prev) => prev.min(outcome.max_id),
+            None => outcome.max_id,
+        });
+        if outcome.drained {
+            drained = true;
             break;
         }
-        let cancelled = state.db.cancel_disconnected_schedules(now, PAGE).await?;
-        if (cancelled as i64) < PAGE {
-            break;
+    }
+    if drained {
+        if let Some(max_id) = observed_max_id {
+            watermark.record_drained(max_id);
         }
     }
     Ok(())
@@ -500,7 +605,7 @@ async fn release_due_pass(
                 {
                     return;
                 }
-                match release_one(state, due, now).await {
+                match release_one(state, due, clock).await {
                     ReleaseOutcome::Done | ReleaseOutcome::DeferredClaimed => {}
                     ReleaseOutcome::UnclaimedError => {
                         unclaimed_err_ref.store(true, Ordering::Relaxed);
@@ -692,11 +797,16 @@ impl From<String> for ReleaseDeferral {
 /// Attempt to release `due` and classify the outcome so rate-limit / claimed
 /// deferrals do not pollute leader backoff while unclaimed DB errors retry
 /// promptly via `failed_pass_pause`.
-async fn release_one(state: &Arc<AppState>, due: &DueSchedule, now: i64) -> ReleaseOutcome {
-    match release(state, due, now).await {
+async fn release_one(
+    state: &Arc<AppState>,
+    due: &DueSchedule,
+    clock: &(dyn Fn() -> i64 + Sync),
+) -> ReleaseOutcome {
+    match release_with_clock(state, due, clock).await {
         Ok(()) => ReleaseOutcome::Done,
         Err(deferral) => {
             count("deferred");
+            let now = clock();
             // Only write `claimed_until` on actual deferral (rate limit or
             // transient failure) rather than adding an extra write tx to every
             // happy-path release under the single leader.
@@ -743,16 +853,27 @@ async fn release_one(state: &Arc<AppState>, due: &DueSchedule, now: i64) -> Rele
     }
 }
 
-/// Take up one due schedule: send its message, end it unsent, or return `Err`
-/// to defer for a later pass.
+/// Take up one due schedule at a fixed timestamp (for deterministic tests).
+#[cfg(test)]
 pub(super) async fn release(
     state: &Arc<AppState>,
     due: &DueSchedule,
     now: i64,
 ) -> Result<(), ReleaseDeferral> {
+    release_with_clock(state, due, &move || now).await
+}
+
+/// Take up one due schedule: send its message, end it unsent, or return `Err`
+/// to defer for a later pass.
+async fn release_with_clock(
+    state: &Arc<AppState>,
+    due: &DueSchedule,
+    clock: &(dyn Fn() -> i64 + Sync),
+) -> Result<(), ReleaseDeferral> {
     if state.config.relay_private_key.is_none() {
         return Ok(());
     }
+    let now = clock();
     let community = due.community_id;
     let tenant = TenantContext::resolved(community, due.host.clone());
     let schedule = PendingSchedule {
@@ -917,12 +1038,21 @@ pub(super) async fn release(
         _ => None,
     };
 
-    let sent = status(state, &schedule, Outcome::Sent(&message.id), now)?;
+    let max_release_at = due.not_before.saturating_add(RELEASE_WINDOW);
+    let release_now = clock();
+    if release_now > max_release_at {
+        return Ok(end_unsent(state, &tenant, &schedule, None, release_now).await?);
+    }
+
+    let sent = status(state, &schedule, Outcome::Sent(&message.id), release_now)?;
     let release = Release {
         schedule,
         due_nip_fi,
         status: &sent,
-        now,
+        now: release_now,
+        max_release_at,
+        clock: Some(clock),
+        window_expired: AtomicBool::new(false),
     };
     match super::ingest::release_scheduled_message(state, &tenant, message.clone(), &release).await
     {
@@ -931,7 +1061,12 @@ pub(super) async fn release(
             count("sent");
             Ok(())
         }
-        Ok(result) if result.message == "disconnected" => Ok(cancel(
+        Ok(_) if release.window_expired.load(Ordering::Relaxed) => {
+            Ok(end_unsent(state, &tenant, &schedule, None, clock()).await?)
+        }
+        // A cancel or a replacement landed first.
+        Ok(_) => Ok(()),
+        Err(IngestError::NipFiDenied(_)) => Ok(cancel(
             state,
             community,
             CancelTarget::Schedule {
@@ -943,8 +1078,6 @@ pub(super) async fn release(
             now,
         )
         .await?),
-        // A cancel or a replacement landed first.
-        Ok(_) => Ok(()),
         Err(ref err) if transient_ingest_error(err).is_some() => Err(ReleaseDeferral::Other(
             transient_ingest_error(err)
                 .unwrap_or("transient error")
@@ -1132,5 +1265,39 @@ mod tests {
             transient_ingest_error(&IngestError::Rejected("invalid: bad imeta".into())),
             None
         );
+    }
+
+    #[test]
+    fn disconnect_sweep_watermark_settles_before_advancing() {
+        let mut wm = DisconnectSweepWatermark::default();
+        assert_eq!(wm.after_id(), 0);
+
+        // Empty table stays at 0.
+        wm.record_drained(0);
+        assert_eq!(wm.after_id(), 0);
+
+        // First observation holds watermark for one settling pass.
+        wm.record_drained(5);
+        assert_eq!(wm.after_id(), 0);
+
+        // Unchanged max_id on the next pass advances swept_through.
+        wm.record_drained(5);
+        assert_eq!(wm.after_id(), 5);
+
+        // Steady stream of new ids still advances past the previously settled id.
+        wm.record_drained(8);
+        assert_eq!(wm.after_id(), 5);
+        wm.record_drained(10);
+        assert_eq!(wm.after_id(), 8);
+        wm.record_drained(10);
+        assert_eq!(wm.after_id(), 10);
+
+        // Pruning shrinking max_id never regresses swept_through.
+        wm.record_drained(0);
+        assert_eq!(wm.after_id(), 10);
+
+        // Reset returns to full sweep (leadership re-election / retention pass).
+        wm.reset();
+        assert_eq!(wm.after_id(), 0);
     }
 }

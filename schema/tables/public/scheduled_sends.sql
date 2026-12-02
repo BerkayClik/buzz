@@ -53,8 +53,8 @@ CREATE INDEX idx_scheduled_sends_expire_status
 CREATE INDEX idx_scheduled_sends_channel
     ON scheduled_sends (community_id, channel_id) WHERE state = 'pending';
 CREATE INDEX idx_scheduled_sends_owner
-    ON scheduled_sends (community_id, owner) WHERE state = 'pending';
+    ON scheduled_sends (community_id, owner) WHERE state = 'pending' AND owner IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_issuer_author
-    ON scheduled_sends (issuer, author) WHERE state = 'pending';
+    ON scheduled_sends (issuer, author) WHERE state = 'pending' AND issuer IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_issuer_owner
-    ON scheduled_sends (issuer, owner) WHERE state = 'pending';
+    ON scheduled_sends (issuer, owner) WHERE state = 'pending' AND issuer IS NOT NULL AND owner IS NOT NULL;

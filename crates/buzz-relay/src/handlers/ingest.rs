@@ -1017,6 +1017,9 @@ pub(crate) async fn check_channel_membership(
                 &fetched
             }
             Err(_) if !is_member => return Err(NOT_A_CHANNEL_MEMBER.to_string()),
+            Err(buzz_db::DbError::ChannelNotFound(_)) => {
+                return Err("invalid: channel not found".to_string());
+            }
             Err(e) => return Err(format!("error: database error: {e}")),
         },
     };
@@ -4115,11 +4118,9 @@ async fn ingest_event_in_mode(
                 });
             }
             super::scheduled_release::StoreOutcome::Disconnected => {
-                return Ok(IngestResult {
-                    event_id: event_id_hex,
-                    accepted: false,
-                    message: "disconnected".into(),
-                });
+                return Err(IngestError::NipFiDenied(
+                    "restricted: authorization denied".into(),
+                ));
             }
         };
         dm_snapshots = snapshots;

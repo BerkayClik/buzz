@@ -499,17 +499,18 @@ pub(crate) async fn accept(
     // Cheap in-memory gate before touching the writer pool: refuse active
     // instructions immediately when the relay cannot run Send Later or when
     // Send Later is completely off for this community (preserving empty-content
-    // cancels and drain-mode duplicate resends).
-    if !relay_can_run_send_later(state)
-        || (!is_enabled(state, community) && !event.content.is_empty())
+    // cancels per NIP-SL check 8 and drain-mode duplicate resends).
+    if !event.content.is_empty()
+        && (!relay_can_run_send_later(state) || !is_enabled(state, community))
     {
         return Err(refused("restricted: send later disabled"));
     }
 
-    // Check 2 (NIP-SL): a resent instruction that already is the head of its
-    // address is confirmed whatever its age, ahead of timestamp drift (check 3).
-    // Skip the DB read when content exceeds `MAX_CONTENT_LEN` since no stored
-    // head can match it; check 3 then check 4 will refuse in spec order.
+    // Check 2 (NIP-SL): a resent instruction that already is the instruction
+    // stored at its address is confirmed whatever its age, ahead of timestamp
+    // drift (check 3). Skip the DB read when content exceeds `MAX_CONTENT_LEN`
+    // since no stored head can match it; check 3 then check 4 will refuse in
+    // spec order.
     let d_tag = (event.content.len() <= MAX_CONTENT_LEN)
         .then(|| {
             event.tags.iter().find_map(|tag| match tag.as_slice() {
@@ -528,7 +529,7 @@ pub(crate) async fn accept(
     };
     if head
         .as_ref()
-        .is_some_and(|head| head.instruction_id == event.id.as_bytes())
+        .is_some_and(|head| head.instruction_stored && head.instruction_id == event.id.as_bytes())
     {
         return Ok(false);
     }

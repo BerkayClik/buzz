@@ -2890,9 +2890,7 @@ async fn handle_delete_group(
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
 
-    if deleted.is_some() {
-        state.notify_scheduled_send_wake();
-    } else {
+    if deleted.is_none() {
         warn!(channel = %channel_id, "channel already deleted or not found");
     }
 
@@ -2912,6 +2910,9 @@ async fn handle_delete_group(
     // Deleted channel: clear both membership and accessible-channels caches.
     // Stale is_member=true entries would bypass the DB's deleted_at guard.
     state.invalidate_channel_deleted(tenant);
+    if deleted.is_some() {
+        state.notify_scheduled_send_wake();
+    }
 
     // Notify every member only after the delete and discovery cleanup, so a
     // client that re-reads on the notice no longer sees the channel. The

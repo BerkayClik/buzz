@@ -357,16 +357,23 @@ async fn a_schedule_that_cannot_be_sent_ends_with_its_reason() {
         .await
         .expect("leave");
     state.invalidate_membership(tenant, left, &author);
-    // Simulate a channel deleted without cancelling its schedules (e.g. a race
-    // during acceptance) so the release-time fallback is exercised.
+    let gone = deleted_by_command.to_string();
+    publish(&b.f, &b.author, 9008, "", &[&["h", &gone]]).await;
+    // Warm `membership_cache` for `deleted` AFTER `publish(9008)` invalidated
+    // the community cache, then delete `deleted` directly without cancelling
+    // its schedules or invalidating the cache. Release-time `check_channel_membership`
+    // must classify `DbError::ChannelNotFound` as a permanent refusal (yielding
+    // `cancelled:channel_deleted`), not a transient `error:` deferral.
+    assert!(state
+        .is_member_cached(community, deleted, &author)
+        .await
+        .expect("warm stale membership cache"));
     sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(community.as_uuid())
         .bind(deleted)
         .execute(state.db.pool())
         .await
         .expect("delete the channel without cancelling");
-    let gone = deleted_by_command.to_string();
-    publish(&b.f, &b.author, 9008, "", &[&["h", &gone]]).await;
     // Publish with a slightly lagging pod clock (`b.now - 5`) and verify the
     // signed `kind:30361` status still satisfies `created_at >= ended_at`.
     let cancelled_ended_at: i64 = sqlx::query_scalar(
@@ -733,12 +740,18 @@ async fn two_releases_racing_after_hold_lapses_post_message_once() {
         due_nip_fi: None,
         status: &status_a,
         now: due + 10,
+        max_release_at: due + super::scheduled_send::RELEASE_WINDOW,
+        clock: None,
+        window_expired: std::sync::atomic::AtomicBool::new(false),
     };
     let rel_b = super::scheduled_release::Release {
         schedule: sched,
         due_nip_fi: None,
         status: &status_b,
         now: due + 11,
+        max_release_at: due + super::scheduled_send::RELEASE_WINDOW,
+        clock: None,
+        window_expired: std::sync::atomic::AtomicBool::new(false),
     };
 
     let (res_a, res_b) = tokio::join!(

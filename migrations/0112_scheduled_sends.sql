@@ -59,11 +59,11 @@ CREATE INDEX idx_scheduled_sends_expire_status
 CREATE INDEX idx_scheduled_sends_channel
     ON scheduled_sends (community_id, channel_id) WHERE state = 'pending';
 CREATE INDEX idx_scheduled_sends_owner
-    ON scheduled_sends (community_id, owner) WHERE state = 'pending';
+    ON scheduled_sends (community_id, owner) WHERE state = 'pending' AND owner IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_issuer_author
-    ON scheduled_sends (issuer, author) WHERE state = 'pending';
+    ON scheduled_sends (issuer, author) WHERE state = 'pending' AND issuer IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_issuer_owner
-    ON scheduled_sends (issuer, owner) WHERE state = 'pending';
+    ON scheduled_sends (issuer, owner) WHERE state = 'pending' AND issuer IS NOT NULL AND owner IS NOT NULL;
 
 -- NIP-FI disconnect records for deferred actions, keyed by issuer and not
 -- owned by a community: one disconnect covers every community of its issuer.
@@ -71,7 +71,7 @@ CREATE INDEX idx_scheduled_sends_issuer_owner
 -- may coexist for one `(issuer, target_pubkey)` until pruned past
 -- `retain_until_secs = max(recorded_at, until) + max_connection_lifetime + max_deferred_horizon`.
 CREATE TABLE nip_fi_disconnects (
-    id BIGSERIAL PRIMARY KEY,
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     issuer TEXT NOT NULL,
     target_pubkey BYTEA NOT NULL CHECK (length(target_pubkey) = 32),
     revoke_through BIGINT,

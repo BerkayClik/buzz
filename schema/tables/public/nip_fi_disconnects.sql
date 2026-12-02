@@ -4,7 +4,7 @@
 -- may coexist for one `(issuer, target_pubkey)` until pruned past
 -- `retain_until_secs = max(recorded_at, until) + max_connection_lifetime + max_deferred_horizon`.
 CREATE TABLE nip_fi_disconnects (
-    id BIGSERIAL PRIMARY KEY,
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     issuer TEXT NOT NULL,
     target_pubkey BYTEA NOT NULL CHECK (length(target_pubkey) = 32),
     revoke_through BIGINT,

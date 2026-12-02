@@ -672,6 +672,9 @@ async fn drive_enforcement(
         if matches!(action, "ban" | "timeout") {
             state.invalidate_restrictions(tenant);
         }
+        if action == "ban" {
+            state.notify_scheduled_send_wake();
+        }
         // A ban closes the target's open sessions clusterwide, matching the
         // in-community kind-9040 ban. It runs before finalize so a crash in
         // between leaves the action non-terminal and recovery re-runs it here;
@@ -786,9 +789,6 @@ async fn run_atomic_mutation(
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("ban failed: {e}"))?;
-            if committed {
-                state.notify_scheduled_send_wake();
-            }
             Ok(committed)
         }
         "timeout" => {
