@@ -374,7 +374,7 @@ pub(crate) async fn run_leader_loop(
     }
 }
 
-struct PassOutcome {
+pub(crate) struct PassOutcome {
     /// Earliest `not_before + RELEASE_WINDOW + 1` among overdue rows skipped
     /// because their community's Send Later flag is currently off.
     earliest_disabled_expiry: Option<i64>,
@@ -382,7 +382,7 @@ struct PassOutcome {
     had_claim_error: bool,
 }
 
-async fn run_pass(
+pub(crate) async fn run_pass(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
     retention: bool,
@@ -391,12 +391,12 @@ async fn run_pass(
     // cancellations do not wait behind a large burst of releases. If any
     // releases ran, sweep once more so newly discovered cancellations (e.g.
     // ban or channel deletion found at release) publish on the same tick.
-    let cancel_before = publish_cancellations_pass(state, clock()).await?;
+    let cancel_before_err = publish_cancellations_pass(state, clock()).await?;
     let release_pass = release_due_pass(state, clock).await?;
-    let mut had_claim_error = cancel_before.had_claim_error || release_pass.had_claim_error;
+    let mut had_claim_error = cancel_before_err || release_pass.had_claim_error;
     if release_pass.had_work {
         match publish_cancellations_pass(state, clock()).await {
-            Ok(cancel_after) => had_claim_error |= cancel_after.had_claim_error,
+            Ok(cancel_after_err) => had_claim_error |= cancel_after_err,
             Err(_) => had_claim_error = true,
         }
     }
@@ -417,16 +417,6 @@ struct ReleasePassResult {
     had_work: bool,
     earliest_disabled_expiry: Option<i64>,
     had_claim_error: bool,
-}
-
-/// One pass over the schedules that are due at `clock()`.
-/// Returns whether any due schedules were found.
-#[cfg(test)]
-pub(crate) async fn release_due(
-    state: &Arc<AppState>,
-    clock: &(dyn Fn() -> i64 + Sync),
-) -> Result<bool, DbError> {
-    Ok(release_due_pass(state, clock).await?.had_work)
 }
 
 async fn release_due_pass(
@@ -479,36 +469,13 @@ async fn release_due_pass(
     }
 }
 
-struct CancelPassResult {
-    #[cfg(test)]
-    had_work: bool,
-    had_claim_error: bool,
-}
-
 /// Store the status of each schedule the relay cancelled, up to one page.
-/// Returns whether any unpublished cancellations were found.
-#[cfg(test)]
-pub(crate) async fn publish_cancellations(
-    state: &Arc<AppState>,
-    now: i64,
-) -> Result<bool, DbError> {
-    Ok(publish_cancellations_pass(state, now).await?.had_work)
-}
-
-async fn publish_cancellations_pass(
-    state: &Arc<AppState>,
-    now: i64,
-) -> Result<CancelPassResult, DbError> {
+/// Returns whether any claim attempt hit a database error.
+async fn publish_cancellations_pass(state: &Arc<AppState>, now: i64) -> Result<bool, DbError> {
     if state.config.relay_private_key.is_none() {
-        return Ok(CancelPassResult {
-            #[cfg(test)]
-            had_work: false,
-            had_claim_error: false,
-        });
+        return Ok(false);
     }
     let rows = state.db.schedules_awaiting_status(now, PAGE).await?;
-    #[cfg(test)]
-    let had_work = !rows.is_empty();
     let had_claim_error = AtomicBool::new(false);
     let claim_err_ref = &had_claim_error;
     futures_util::stream::iter(rows)
@@ -576,11 +543,7 @@ async fn publish_cancellations_pass(
             }
         })
         .await;
-    Ok(CancelPassResult {
-        #[cfg(test)]
-        had_work,
-        had_claim_error: had_claim_error.load(Ordering::Relaxed),
-    })
+    Ok(had_claim_error.load(Ordering::Relaxed))
 }
 
 /// Sign the status of `schedule`.
@@ -857,7 +820,7 @@ pub(super) async fn release(
 }
 
 /// Cancel the schedules a cause that is already in force covers. Their
-/// statuses follow from [`publish_cancellations`].
+/// statuses follow from [`publish_cancellations_pass`].
 async fn cancel(
     state: &AppState,
     community: buzz_core::CommunityId,
@@ -986,13 +949,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wait_for_wake_pulls_deadline_forward_and_ignores_far_wakes() {
-        let (tx, mut rx) = broadcast::channel(8);
+    async fn wait_for_wake_handles_pull_forward_immediate_lagged_and_closed() {
+        let (tx, mut rx) = broadcast::channel(2);
         let origin_ms: i64 = 1_900_000_000_000;
         let started = tokio::time::Instant::now();
         let now_ms = move || origin_ms + started.elapsed().as_millis() as i64;
 
-        // Send a far-future wake (12h away) followed by a near-term wake (10s away).
+        // Far-future wake (12h away) ignored; near-term wake (10s away) pulls deadline forward.
         tx.send(ScheduledSendWake {
             wake_at: 1_900_000_000 + 12 * 3600,
         })
@@ -1001,7 +964,6 @@ mod tests {
             wake_at: 1_900_000_010,
         })
         .expect("near wake");
-
         wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
         assert_eq!(started.elapsed(), Duration::from_millis(10_050));
 
@@ -1011,28 +973,22 @@ mod tests {
         wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
         assert_eq!(t1.elapsed(), Duration::ZERO);
 
-        // Closed channel finishes remaining sleep cleanly without spinning.
-        drop(tx);
+        // Lagged broadcast receiver wakes immediately rather than dropping a hint.
+        for _ in 0..3 {
+            tx.send(ScheduledSendWake {
+                wake_at: 9_999_999_999,
+            })
+            .expect("overflow capacity=2");
+        }
         let t2 = tokio::time::Instant::now();
+        wait_for_wake(Duration::from_secs(60), &mut rx, &now_ms).await;
+        assert_eq!(t2.elapsed(), Duration::ZERO);
+
+        // Closed channel waits out the remaining sleep cleanly without spinning.
+        drop(tx);
+        let t3 = tokio::time::Instant::now();
         wait_for_wake(Duration::from_secs(5), &mut rx, &now_ms).await;
-        assert_eq!(t2.elapsed(), Duration::from_secs(5));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn wait_for_wake_returns_immediately_on_lagged_receiver() {
-        let (tx, mut rx) = broadcast::channel(1);
-        tx.send(ScheduledSendWake {
-            wake_at: 9_999_999_999,
-        })
-        .expect("first");
-        tx.send(ScheduledSendWake {
-            wake_at: 9_999_999_999,
-        })
-        .expect("second overflows capacity=1");
-
-        let started = tokio::time::Instant::now();
-        wait_for_wake(Duration::from_secs(60), &mut rx, &|| 1_900_000_000_000).await;
-        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(t3.elapsed(), Duration::from_secs(5));
     }
 
     #[test]

@@ -1420,19 +1420,6 @@ impl Db {
         })
     }
 
-    /// Return the IDs of all currently active, non-deleted communities.
-    #[datastore_span(name = "active_community_ids", system = "postgresql")]
-    pub async fn active_community_ids(&self) -> Result<Vec<CommunityId>> {
-        let mut conn =
-            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM communities WHERE deleted_at IS NULL AND deletion_state = 'active'",
-        )
-        .fetch_all(&mut *conn)
-        .await?;
-        Ok(ids.into_iter().map(CommunityId::from_uuid).collect())
-    }
-
     /// Apply the retention periods in every community that has something past
     /// them: see `expire_in_transaction`. Returns how many schedules changed.
     #[datastore_span(name = "expire_schedules", system = "postgresql")]

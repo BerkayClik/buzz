@@ -77,6 +77,65 @@ const ACTIVE: ActiveSchedule = ActiveSchedule {
     owner: None,
 };
 
+async fn new_community(db: &Db, prefix: &str) -> CommunityId {
+    db.ensure_configured_community(&format!("{prefix}-{}.test", Uuid::new_v4().simple()))
+        .await
+        .expect("community")
+        .id
+}
+
+async fn head_state(db: &Db, community: CommunityId, author: &Keys, schedule: &str) -> String {
+    db.schedule_head(community, &author.public_key().to_bytes(), schedule)
+        .await
+        .expect("head")
+        .expect("schedule exists")
+        .state
+}
+
+async fn store_gen1(
+    db: &Db,
+    community: CommunityId,
+    signer: &Keys,
+    schedule: &str,
+    active: ActiveSchedule,
+    nip_fi: Option<NipFiAdmissionContext<'_>>,
+    now: i64,
+) -> (Event, InstructionOutcome) {
+    let ev = instruction_event(signer, schedule, 1);
+    let outcome = db
+        .store_schedule_instruction(
+            community,
+            &ScheduleInstruction {
+                event: &ev,
+                schedule_id: schedule,
+                generation: 1,
+                active: Some(active),
+                nip_fi,
+                max_pending: 100,
+            },
+            now,
+        )
+        .await
+        .expect("store gen1");
+    (ev, outcome)
+}
+
+fn fi_ctx<'a>(
+    issuer: &'a str,
+    iat: (i64, i32),
+    adm: (i64, i32),
+    owner: Option<[u8; 32]>,
+) -> NipFiAdmissionContext<'a> {
+    NipFiAdmissionContext {
+        issuer,
+        iat_secs: iat.0,
+        iat_nanos: iat.1,
+        admission_secs: adm.0,
+        admission_nanos: adm.1,
+        admission_owner: owner,
+    }
+}
+
 impl Fixture {
     async fn store(
         &self,
@@ -126,12 +185,7 @@ impl Fixture {
     }
 
     async fn state_in(&self, community: CommunityId, author: &Keys, schedule: &str) -> String {
-        self.db
-            .schedule_head(community, &author.public_key().to_bytes(), schedule)
-            .await
-            .expect("head")
-            .expect("schedule exists")
-            .state
+        head_state(&self.db, community, author, schedule).await
     }
 
     async fn stored(&self, event: &Event) -> bool {
@@ -586,11 +640,7 @@ async fn a_claim_holds_a_due_schedule_until_it_lapses() {
 #[ignore = "requires Postgres"]
 async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences_admissions() {
     let f = fixture().await;
-    let c2 =
-        f.db.ensure_configured_community(&format!("sched-c2-{}.test", Uuid::new_v4().simple()))
-            .await
-            .expect("second community")
-            .id;
+    let c2 = new_community(&f.db, "sched-c2").await;
 
     let (owner, agent, other_user) = (Keys::generate(), Keys::generate(), Keys::generate());
     let owner_pk = owner.public_key().to_bytes();
@@ -607,31 +657,24 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
                     adm: (i64, i32),
                     recorded_owner: Option<[u8; 32]>| {
         let db = f.db.clone();
-        let ev = instruction_event(signer, schedule, 1);
+        let signer = signer.clone();
         let (schedule, issuer) = (schedule.to_string(), issuer.to_string());
         async move {
-            let instruction = ScheduleInstruction {
-                event: &ev,
-                schedule_id: &schedule,
-                generation: 1,
-                active: Some(ActiveSchedule {
-                    not_before: T,
-                    channel_id: Uuid::from_u128(1),
-                    owner: recorded_owner,
-                }),
-                nip_fi: Some(NipFiAdmissionContext {
-                    issuer: &issuer,
-                    iat_secs: iat.0,
-                    iat_nanos: iat.1,
-                    admission_secs: adm.0,
-                    admission_nanos: adm.1,
-                    admission_owner: recorded_owner,
-                }),
-                max_pending: 100,
+            let active = ActiveSchedule {
+                owner: recorded_owner,
+                ..ACTIVE
             };
-            db.store_schedule_instruction(community, &instruction, T)
-                .await
-                .expect("store fi instruction")
+            store_gen1(
+                &db,
+                community,
+                &signer,
+                &schedule,
+                active,
+                Some(fi_ctx(&issuer, iat, adm, recorded_owner)),
+                T,
+            )
+            .await
+            .1
         }
     };
 
@@ -795,37 +838,30 @@ async fn concurrent_disconnects_enforce_per_issuer_capacity_without_overshoot() 
 #[ignore = "requires Postgres"]
 async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublished_cancellations() {
     let f = fixture().await;
-    let active =
-        f.db.ensure_configured_community(&format!("sched-act-{}.test", Uuid::new_v4().simple()))
-            .await
-            .expect("active community")
-            .id;
+    let active = new_community(&f.db, "sched-act").await;
     let author = Keys::generate();
     let author_bytes = author.public_key().to_bytes();
 
     let seed_cancelled = |community: CommunityId, not_before: i64, channel_id: Uuid| {
         let db = f.db.clone();
+        let author = author.clone();
         let sched = schedule_id();
-        let ev = instruction_event(&author, &sched, 1);
         async move {
-            let ins = ScheduleInstruction {
-                event: &ev,
-                schedule_id: &sched,
-                generation: 1,
-                active: Some(ActiveSchedule {
+            let (_, outcome) = store_gen1(
+                &db,
+                community,
+                &author,
+                &sched,
+                ActiveSchedule {
                     not_before,
                     channel_id,
                     owner: None,
-                }),
-                nip_fi: None,
-                max_pending: 100,
-            };
-            assert_eq!(
-                db.store_schedule_instruction(community, &ins, T - 6_000)
-                    .await
-                    .unwrap(),
-                InstructionOutcome::Stored
-            );
+                },
+                None,
+                T - 6_000,
+            )
+            .await;
+            assert_eq!(outcome, InstructionOutcome::Stored);
             assert_eq!(
                 db.cancel_schedules(
                     community,
@@ -973,16 +1009,8 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
 #[ignore = "requires Postgres"]
 async fn nip_fi_disconnect_fails_on_fenced_community_and_skips_tombstoned() {
     let f = fixture().await;
-    let fenced =
-        f.db.ensure_configured_community(&format!("sched-fenced-{}.test", Uuid::new_v4().simple()))
-            .await
-            .expect("fenced community")
-            .id;
-    let tombstoned =
-        f.db.ensure_configured_community(&format!("sched-tomb-{}.test", Uuid::new_v4().simple()))
-            .await
-            .expect("tombstoned community")
-            .id;
+    let fenced = new_community(&f.db, "sched-fenced").await;
+    let tombstoned = new_community(&f.db, "sched-tomb").await;
 
     let author = Keys::generate();
     let author_bytes = author.public_key().to_bytes();
@@ -990,38 +1018,13 @@ async fn nip_fi_disconnect_fails_on_fenced_community_and_skips_tombstoned() {
     let now = f.db.storage_clock_now().await.expect("clock");
 
     let (s_active, s_fenced, s_tomb) = (schedule_id(), schedule_id(), schedule_id());
+    let nip_fi = Some(fi_ctx(&issuer, (now.0 - 10, 0), now, None));
     for (community, sched) in [
         (f.community, &s_active),
         (fenced, &s_fenced),
         (tombstoned, &s_tomb),
     ] {
-        let ev = instruction_event(&author, sched, 1);
-        let outcome =
-            f.db.store_schedule_instruction(
-                community,
-                &ScheduleInstruction {
-                    event: &ev,
-                    schedule_id: sched,
-                    generation: 1,
-                    active: Some(ActiveSchedule {
-                        not_before: T,
-                        channel_id: Uuid::from_u128(1),
-                        owner: None,
-                    }),
-                    nip_fi: Some(NipFiAdmissionContext {
-                        issuer: &issuer,
-                        iat_secs: now.0 - 10,
-                        iat_nanos: 0,
-                        admission_secs: now.0,
-                        admission_nanos: now.1,
-                        admission_owner: None,
-                    }),
-                    max_pending: 100,
-                },
-                T,
-            )
-            .await
-            .expect("store");
+        let (_, outcome) = store_gen1(&f.db, community, &author, sched, ACTIVE, nip_fi, T).await;
         assert_eq!(outcome, InstructionOutcome::Stored);
     }
 
@@ -1106,36 +1109,25 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
         .await
         .expect("hold exclusive lock");
 
-        let db = f.db.clone();
-        let community = f.community;
-        let sched = schedule_id();
-        let ev = instruction_event(&author, &sched, 1);
-        let iss = issuer.clone();
+        let (db, community, author_c, sched, iss) = (
+            f.db.clone(),
+            f.community,
+            author.clone(),
+            schedule_id(),
+            issuer.clone(),
+        );
         let mut accept_fut = Box::pin(async move {
-            db.store_schedule_instruction(
+            store_gen1(
+                &db,
                 community,
-                &ScheduleInstruction {
-                    event: &ev,
-                    schedule_id: &sched,
-                    generation: 1,
-                    active: Some(ActiveSchedule {
-                        not_before: T,
-                        channel_id: Uuid::from_u128(1),
-                        owner: None,
-                    }),
-                    nip_fi: Some(NipFiAdmissionContext {
-                        issuer: &iss,
-                        iat_secs: now.0 - 10,
-                        iat_nanos: 0,
-                        admission_secs: now.0,
-                        admission_nanos: now.1,
-                        admission_owner: None,
-                    }),
-                    max_pending: 100,
-                },
+                &author_c,
+                &sched,
+                ACTIVE,
+                Some(fi_ctx(&iss, (now.0 - 10, 0), now, None)),
                 T,
             )
             .await
+            .1
         });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(120), &mut accept_fut)
@@ -1144,10 +1136,7 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
             "store_schedule_instruction must block while exclusive issuer lock is held"
         );
         hold_tx.commit().await.expect("release exclusive lock");
-        assert_eq!(
-            accept_fut.await.expect("accept after unlock"),
-            InstructionOutcome::Stored
-        );
+        assert_eq!(accept_fut.await, InstructionOutcome::Stored);
     }
 
     // 1b. Shared issuer lock blocks `record_nip_fi_disconnect_and_cancel`.
@@ -1196,30 +1185,10 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
         let racer_bytes = racer.public_key().to_bytes();
         let race_issuer = format!("https://issuer-race-{}.example", Uuid::new_v4().simple());
         let sched = schedule_id();
-        let ev = instruction_event(&racer, &sched, 1);
         let t0 = f.db.storage_clock_now().await.expect("race clock");
-
-        let ins = ScheduleInstruction {
-            event: &ev,
-            schedule_id: &sched,
-            generation: 1,
-            active: Some(ActiveSchedule {
-                not_before: T,
-                channel_id: Uuid::from_u128(1),
-                owner: None,
-            }),
-            nip_fi: Some(NipFiAdmissionContext {
-                issuer: &race_issuer,
-                iat_secs: t0.0 - 10,
-                iat_nanos: 0,
-                admission_secs: t0.0,
-                admission_nanos: t0.1,
-                admission_owner: None,
-            }),
-            max_pending: 100,
-        };
-        let (accept_res, disc_res) = tokio::join!(
-            f.db.store_schedule_instruction(f.community, &ins, T),
+        let nip_fi = Some(fi_ctx(&race_issuer, (t0.0 - 10, 0), t0, None));
+        let ((_, accept_outcome), disc_res) = tokio::join!(
+            store_gen1(&f.db, f.community, &racer, &sched, ACTIVE, nip_fi, T),
             f.db.record_nip_fi_disconnect_and_cancel(
                 &race_issuer,
                 &racer_bytes,
@@ -1230,7 +1199,6 @@ async fn accept_and_disconnect_serialize_on_issuer_lock() {
                 100,
             )
         );
-        let accept_outcome = accept_res.expect("race accept");
         let disc_outcome = disc_res.expect("race disconnect");
         match accept_outcome {
             InstructionOutcome::Stored => {
@@ -1268,52 +1236,16 @@ async fn withdraw_all_pending_schedules_cancels_as_withdrawn_and_flags_fenced() 
         crate::test_support::ScratchDb::migrated(&crate::test_support::database_url(), "sched_wd")
             .await;
     let db = Db::from_pool(pool);
-    let c1 = db
-        .ensure_configured_community("sched-w1.test")
-        .await
-        .expect("c1")
-        .id;
-    let c2 = db
-        .ensure_configured_community("sched-w2.test")
-        .await
-        .expect("c2")
-        .id;
-    let fenced = db
-        .ensure_configured_community("sched-wf.test")
-        .await
-        .expect("fenced")
-        .id;
-    let tombstoned = db
-        .ensure_configured_community("sched-wt.test")
-        .await
-        .expect("tombstoned")
-        .id;
+    let c1 = new_community(&db, "sched-w1").await;
+    let c2 = new_community(&db, "sched-w2").await;
+    let fenced = new_community(&db, "sched-wf").await;
+    let tombstoned = new_community(&db, "sched-wt").await;
 
     let author = Keys::generate();
-    let author_bytes = author.public_key().to_bytes();
     let (s1, s2, sf, st) = (schedule_id(), schedule_id(), schedule_id(), schedule_id());
     let mut stored_events = Vec::new();
     for (community, sched) in [(c1, &s1), (c2, &s2), (fenced, &sf), (tombstoned, &st)] {
-        let ev = instruction_event(&author, sched, 1);
-        let outcome = db
-            .store_schedule_instruction(
-                community,
-                &ScheduleInstruction {
-                    event: &ev,
-                    schedule_id: sched,
-                    generation: 1,
-                    active: Some(ActiveSchedule {
-                        not_before: T,
-                        channel_id: Uuid::from_u128(1),
-                        owner: None,
-                    }),
-                    nip_fi: None,
-                    max_pending: 100,
-                },
-                T,
-            )
-            .await
-            .expect("store");
+        let (ev, outcome) = store_gen1(&db, community, &author, sched, ACTIVE, None, T).await;
         assert_eq!(outcome, InstructionOutcome::Stored);
         stored_events.push((community, ev));
     }
@@ -1332,30 +1264,9 @@ async fn withdraw_all_pending_schedules_cancels_as_withdrawn_and_flags_fenced() 
         "only the reversibly fenced community pending send must be counted (not tombstoned)"
     );
     assert_eq!(report.awaiting_status, 2);
-    assert_eq!(
-        db.schedule_head(c1, &author_bytes, &s1)
-            .await
-            .expect("head c1")
-            .expect("present")
-            .state,
-        "cancelled"
-    );
-    assert_eq!(
-        db.schedule_head(c2, &author_bytes, &s2)
-            .await
-            .expect("head c2")
-            .expect("present")
-            .state,
-        "cancelled"
-    );
-    assert_eq!(
-        db.schedule_head(fenced, &author_bytes, &sf)
-            .await
-            .expect("head fenced")
-            .expect("present")
-            .state,
-        "pending"
-    );
+    assert_eq!(head_state(&db, c1, &author, &s1).await, "cancelled");
+    assert_eq!(head_state(&db, c2, &author, &s2).await, "cancelled");
+    assert_eq!(head_state(&db, fenced, &author, &sf).await, "pending");
     let instruction_present: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM events WHERE community_id = $1 AND id = $2)",
     )
@@ -1395,16 +1306,8 @@ async fn next_schedule_wake_at_tracks_horizon_retries_and_cancellations() {
     let (pool, _scratch) =
         crate::test_support::ScratchDb::migrated(&admin_url, "sched_next_wake").await;
     let db = Db::from_pool(pool);
-    let active_community = db
-        .ensure_configured_community("sched-wake-active.test")
-        .await
-        .expect("active community")
-        .id;
-    let deleted_community = db
-        .ensure_configured_community("sched-wake-deleted.test")
-        .await
-        .expect("deleted community")
-        .id;
+    let active_community = new_community(&db, "sched-wake-active").await;
+    let deleted_community = new_community(&db, "sched-wake-deleted").await;
 
     // 1. Empty table -> None.
     assert_eq!(db.next_schedule_wake_at(T).await.expect("empty wake"), None);
@@ -1413,36 +1316,26 @@ async fn next_schedule_wake_at_tracks_horizon_retries_and_cancellations() {
     let author_bytes = author.public_key().to_bytes();
 
     // 2. Future pending sends return the earliest `not_before` among active communities.
-    let s_far = schedule_id();
-    let s_near = schedule_id();
-    let s_deleted = schedule_id();
+    let (s_far, s_near, s_deleted) = (schedule_id(), schedule_id(), schedule_id());
     for (community, sched, due) in [
         (active_community, &s_far, T + 3_600),
         (active_community, &s_near, T + 120),
         (deleted_community, &s_deleted, T + 10),
     ] {
-        let ev = instruction_event(&author, sched, 1);
-        assert_eq!(
-            db.store_schedule_instruction(
-                community,
-                &ScheduleInstruction {
-                    event: &ev,
-                    schedule_id: sched,
-                    generation: 1,
-                    active: Some(ActiveSchedule {
-                        not_before: due,
-                        channel_id: Uuid::from_u128(1),
-                        owner: None,
-                    }),
-                    nip_fi: None,
-                    max_pending: 100,
-                },
-                T,
-            )
-            .await
-            .expect("store future"),
-            InstructionOutcome::Stored
-        );
+        let (_, outcome) = store_gen1(
+            &db,
+            community,
+            &author,
+            sched,
+            ActiveSchedule {
+                not_before: due,
+                ..ACTIVE
+            },
+            None,
+            T,
+        )
+        .await;
+        assert_eq!(outcome, InstructionOutcome::Stored);
     }
     crate::test_support::set_deletion_state(db.pool(), *deleted_community.as_uuid(), "tombstone")
         .await;

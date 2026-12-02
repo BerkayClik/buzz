@@ -13,7 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::{create_channel, http_auth};
-use super::scheduled_release::{publish_cancellations, release, release_due};
+use super::scheduled_release::{release, run_pass};
 use super::scheduled_send::{ACCEPTING_FLAG, RELEASE_WINDOW};
 use super::scheduled_send_postgres_tests::{bench, bench_with, new_address, signed, switch, Bench};
 use super::system_channel_postgres_tests::{publish, req, sorted, LiveReq};
@@ -47,17 +47,33 @@ async fn schedule(b: &Bench, message: &Event) -> String {
 
 /// One pass of the release loop at `now`.
 async fn pass(state: &Arc<AppState>, now: i64) {
-    let _ = publish_cancellations(state, now)
-        .await
-        .expect("cancellation statuses");
-    let release_work = release_due(state, &move || now)
+    let _ = run_pass(state, &move || now, false)
         .await
         .expect("release pass");
-    if release_work {
-        let _ = publish_cancellations(state, now)
-            .await
-            .expect("post-release cancellation statuses");
-    }
+}
+
+/// Clone `state` with a mutated config for single-test gating checks.
+fn with_config(
+    state: &Arc<AppState>,
+    mutate: impl FnOnce(&mut crate::config::Config),
+) -> Arc<AppState> {
+    let mut cfg = (*state.config).clone();
+    mutate(&mut cfg);
+    let mut cloned = (**state).clone();
+    cloned.config = Arc::new(cfg);
+    Arc::new(cloned)
+}
+
+/// Load the due schedule row for `address` at `at`.
+async fn due_row(b: &Bench, address: &str, at: i64) -> buzz_db::scheduled_send::DueSchedule {
+    b.f.state
+        .db
+        .due_schedules(at, None, 100)
+        .await
+        .expect("due schedules")
+        .into_iter()
+        .find(|r| r.community_id == b.f.tenant.community() && r.schedule_id == address)
+        .expect("scheduled row is due")
 }
 
 /// How the schedule at `address` ended, from its stored status: the status,
@@ -237,7 +253,8 @@ async fn a_change_and_a_release_cannot_both_win() {
     let address = schedule(&b, &message).await;
     let cancel = b.cancel(&address, 2, b.now + 1);
     let at_due = move || due;
-    let (released, changed) = tokio::join!(release_due(&other_process, &at_due), b.submit(&cancel));
+    let (released, changed) =
+        tokio::join!(run_pass(&other_process, &at_due, false), b.submit(&cancel));
     released.expect("release pass");
     let was_sent = !stored(&b, &[&message]).await.is_empty();
     match changed {
@@ -350,9 +367,7 @@ async fn a_schedule_that_cannot_be_sent_ends_with_its_reason() {
         .expect("delete the channel without cancelling");
     let gone = deleted_by_command.to_string();
     publish(&b.f, &b.author, 9008, "", &[&["h", &gone]]).await;
-    publish_cancellations(state, b.now)
-        .await
-        .expect("cancellation statuses");
+    pass(state, b.now).await;
     assert_eq!(
         ended(at_deletion).await,
         reason("cancelled:channel_deleted")
@@ -517,9 +532,7 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
         .ban_community_member(community, &owner, &owner, None, None)
         .await
         .expect("ban the owner");
-    publish_cancellations(state, due)
-        .await
-        .expect("cancellation statuses");
+    pass(state, due).await;
     for address in &cancelled {
         assert_eq!(
             outcome(&b, address).await,
@@ -746,17 +759,7 @@ async fn transient_error_during_release_defers_instead_of_failing() {
     let due = b.now + 86_500;
     let message = note(&b, b.channel, due, "survives transient db outage", &[]);
     let address = schedule(&b, &message).await;
-
-    let due_rows =
-        b.f.state
-            .db
-            .due_schedules(due, None, 100)
-            .await
-            .expect("due schedules");
-    let due_row = due_rows
-        .into_iter()
-        .find(|r| r.community_id == b.f.tenant.community() && r.schedule_id == address)
-        .expect("scheduled row is due");
+    let row = due_row(&b, &address, due).await;
 
     // Simulate a transient DB failure with a closed pool on a cloned AppState.
     let closed_pool = sqlx::postgres::PgPoolOptions::new()
@@ -766,16 +769,13 @@ async fn transient_error_during_release_defers_instead_of_failing() {
     closed_pool.close().await;
     let mut degraded = (*b.f.state).clone();
     degraded.db = buzz_db::Db::from_pool(closed_pool);
-    let degraded = Arc::new(degraded);
-
-    let err = release(&degraded, &due_row, due)
+    let err = release(&Arc::new(degraded), &row, due)
         .await
         .expect_err("closed DB must defer release");
     assert!(
         err.contains("database error"),
         "expected transient database error, got: {err}"
     );
-    // Schedule remains pending with no failure status.
     let head =
         b.f.state
             .db
@@ -792,13 +792,10 @@ async fn transient_error_during_release_defers_instead_of_failing() {
     assert!(stored(&b, &[&message]).await.is_empty());
 
     // Once healthy, releasing the due schedule succeeds normally.
-    release(&b.f.state, &due_row, due + 10)
+    release(&b.f.state, &row, due + 10)
         .await
         .expect("release after recovery");
-    assert_eq!(
-        outcome(&b, &address).await,
-        Some(format!("sent:{}", message.id.to_hex()))
-    );
+    assert_eq!(outcome(&b, &address).await, sent(&message));
     assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
 }
 
@@ -819,66 +816,42 @@ async fn deferred_actions_off_blocks_release_while_nip_fi_evaluates() {
         &[],
     );
     let address = schedule(&b, &message).await;
-    let due_row =
-        b.f.state
-            .db
-            .due_schedules(due, None, 100)
+    let row = due_row(&b, &address, due).await;
+
+    // 1. NIP-FI Enforce with deferred_actions_enabled = false, and unset relay_private_key, both block release.
+    for state_blocked in [
+        with_config(&b.f.state, |cfg| {
+            cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+            cfg.nip_fi.deferred_actions_enabled = false;
+        }),
+        with_config(&b.f.state, |cfg| {
+            cfg.relay_private_key = None;
+        }),
+    ] {
+        assert!(!super::scheduled_send::is_enabled(
+            &state_blocked,
+            b.f.tenant.community()
+        ));
+        release(&state_blocked, &row, due)
             .await
-            .expect("due schedules")
-            .into_iter()
-            .find(|r| r.community_id == b.f.tenant.community() && r.schedule_id == address)
-            .expect("scheduled row is due");
+            .expect("blocked release returns Ok without sending");
+        assert!(stored(&b, &[&message]).await.is_empty());
+        assert_eq!(outcome(&b, &address).await, None);
+    }
 
-    // 1. NIP-FI Enforce with deferred_actions_enabled = false blocks release.
-    let mut cfg_off = (*b.f.state.config).clone();
-    cfg_off.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-    cfg_off.nip_fi.deferred_actions_enabled = false;
-    let mut state_off = (*b.f.state).clone();
-    state_off.config = Arc::new(cfg_off);
-    let state_off = Arc::new(state_off);
-    assert!(!super::scheduled_send::is_enabled(
-        &state_off,
-        b.f.tenant.community()
-    ));
-    release(&state_off, &due_row, due)
-        .await
-        .expect("release with deferred off");
-    assert!(stored(&b, &[&message]).await.is_empty());
-    assert_eq!(outcome(&b, &address).await, None);
-
-    // 2. Unset relay_private_key also blocks release and status signing.
-    let mut cfg_no_key = (*b.f.state.config).clone();
-    cfg_no_key.relay_private_key = None;
-    let mut state_no_key = (*b.f.state).clone();
-    state_no_key.config = Arc::new(cfg_no_key);
-    let state_no_key = Arc::new(state_no_key);
-    assert!(!super::scheduled_send::is_enabled(
-        &state_no_key,
-        b.f.tenant.community()
-    ));
-    release(&state_no_key, &due_row, due)
-        .await
-        .expect("release without key");
-    assert!(stored(&b, &[&message]).await.is_empty());
-
-    // 3. Re-enabling deferred actions with the configured key releases normally.
-    let mut cfg_on = (*b.f.state.config).clone();
-    cfg_on.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-    cfg_on.nip_fi.deferred_actions_enabled = true;
-    let mut state_on = (*b.f.state).clone();
-    state_on.config = Arc::new(cfg_on);
-    let state_on = Arc::new(state_on);
+    // 2. Re-enabling deferred actions with the configured key releases normally.
+    let state_on = with_config(&b.f.state, |cfg| {
+        cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+        cfg.nip_fi.deferred_actions_enabled = true;
+    });
     assert!(super::scheduled_send::is_enabled(
         &state_on,
         b.f.tenant.community()
     ));
-    release(&state_on, &due_row, due)
+    release(&state_on, &row, due)
         .await
         .expect("release with deferred on");
-    assert_eq!(
-        outcome(&b, &address).await,
-        Some(format!("sent:{}", message.id.to_hex()))
-    );
+    assert_eq!(outcome(&b, &address).await, sent(&message));
     assert_eq!(stored(&b, &[&message]).await, vec![message.id.to_hex()]);
 }
 
