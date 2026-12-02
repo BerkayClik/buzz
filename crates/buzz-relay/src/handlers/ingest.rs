@@ -1207,7 +1207,7 @@ pub(crate) async fn resolve_nip10_thread_meta(
 
     let reader = effective_message_author(event, &state.relay_keypair.public_key());
     let parent_event = parent_event_result
-        .map_err(|e| format!("db error looking up parent: {e}"))?
+        .map_err(|e| format!("error: db error looking up parent: {e}"))?
         .filter(|parent| target_readable_in_channel(parent, channel_id, &reader))
         .ok_or_else(|| "reply parent not found".to_string())?;
 
@@ -1218,8 +1218,8 @@ pub(crate) async fn resolve_nip10_thread_meta(
     let client_root_bytes =
         hex::decode(&root_hex).map_err(|_| "invalid root event ID hex".to_string())?;
 
-    let parent_meta =
-        parent_meta_result.map_err(|e| format!("db error looking up thread metadata: {e}"))?;
+    let parent_meta = parent_meta_result
+        .map_err(|e| format!("error: db error looking up thread metadata: {e}"))?;
 
     let (final_root_bytes, root_created, depth) = match parent_meta {
         Some(meta) => {
@@ -3730,7 +3730,13 @@ async fn ingest_event_in_mode(
         if let Some(ch_id) = channel_id {
             resolve_nip10_thread_meta(tenant.community(), &event, ch_id, state)
                 .await
-                .map_err(|msg| IngestError::Rejected(format!("invalid: {msg}")))?
+                .map_err(|msg| {
+                    if msg.starts_with("error:") {
+                        IngestError::Internal(msg)
+                    } else {
+                        IngestError::Rejected(format!("invalid: {msg}"))
+                    }
+                })?
         } else {
             None
         }

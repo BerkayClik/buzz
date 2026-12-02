@@ -546,25 +546,20 @@ record **fences** an admission when all of these hold:
 - The admission happened at or before `recorded_at`, or before `until`.
   The relay MUST determine every admission's time and `recorded_at` on one
   clock, that of the durable storage, so that wall-clock skew between processes
-  cannot leave an admission unfenced.  It MAY read the storage clock directly
-  no later than it checks the deny set.  Alternatively, it MAY project the
-  admission instant against a periodically calibrated monotonic-to-storage clock
-  anchor with a conservative early drift margin, freezing the admission time so
-  it does not drift earlier as a session ages.  If no fresh anchor is available,
-  it MAY record a local monotonic instant no later than the deny-set check and
-  reconstruct `storage_now - elapsed - drift_margin(elapsed)` inside the
-  deferred-action write transaction, sampling `elapsed` at `storage_now` (after
-  pool and lock waits) and adding a matching retention cushion.  The
-  connection's lifetime is counted from the admission instant.
+  cannot leave an admission unfenced.  The stored admission time MUST NOT be
+  later, on the storage clock, than the deny-set check for that admission (for
+  example, by reading the storage clock directly or projecting a local
+  monotonic instant captured no later than the deny-set check with a
+  conservative early drift margin).  The connection's lifetime is counted from
+  the admission instant.
 
 When a disconnect command passes step 7 of `VerifyCommandJwt`, the relay MUST
 close live sessions and propagate the deny entry immediately as specified
-above, regardless of deferred-action storage health.  When deferred actions are
-enabled, the relay MUST also write the command's disconnect record to durable
-storage before answering `200`.  Writing the disconnect record does not touch
-tenant deferred-action tables.  If writing the disconnect record fails or would
-exceed the per-issuer record bound below, live sessions remain closed and the
-relay MUST reject the command `503`.  An issuer that gets this `503`, or no
+above, regardless of deferred-action storage health.  A relay that supports
+deferred actions MUST also write the command's disconnect record to durable
+storage before answering `200`.  If writing the disconnect record fails or
+would exceed the per-issuer record bound below, live sessions remain closed and
+the relay MUST reject the command `503`.  An issuer that gets this `503`, or no
 answer, retries with a freshly signed command (new `jti`), because the `jti`
 and the deny entry of step 7 may already be recorded.  The retry writes its own
 record with its own `recorded_at`.  A command has taken full effect for
@@ -584,15 +579,20 @@ Enforcement belongs to each deferred-action feature:
    admission and refuse any fenced admission with `authorization_denied`.
 2. Before executing a deferred action, the executor MUST re-check durable
    disconnect records inside the execution transaction against the stored
-   admission metadata and cancel any fenced action instead of executing it.
-   Because admission time and `recorded_at` share one storage clock and
-   disconnect records remain retained across `L + H`, an acceptance that races
-   a disconnect either fails at acceptance or is cancelled before execution and
-   never executes.
-3. A background worker MAY asynchronously sweep pending deferred actions
-   against durable disconnect records (one community per transaction) so
-   cancellations and user-visible statuses surface promptly before execution
-   time.
+   admission metadata, serialized against disconnect recording so that a fenced
+   action never commits after the disconnect command answers `200`, and cancel
+   any fenced action instead of executing it.  Because admission time and
+   `recorded_at` share one storage clock and disconnect records remain retained
+   across `L + H`, an acceptance that races a disconnect either fails at
+   acceptance or is cancelled before execution and never commits after `200`.
+3. A relay SHOULD asynchronously sweep pending deferred actions against durable
+   disconnect records so cancellations and user-visible statuses surface
+   promptly before execution time.
+
+A relay MUST NOT accept deferred actions while any process answering disconnect
+commands for the same storage does not record disconnects as specified by this
+section.  Before running processes that do not enforce this section against the
+same storage, the operator MUST end every pending deferred action.
 
 A cancelled deferred action stays cancelled: a later assertion for the same key
 does not restore it.  [FI-TRACE-DEFERRED-ACTIONS]
@@ -711,8 +711,11 @@ VerifyCommandJwt(token, request_method, request_path, request_body_pubkey):
                        until=until, scope=scope)
 ```
 
-Any failure at any step is fail-closed: no sessions are closed and the relay
-returns the appropriate error. Only an unknown shared-storage outcome, described below, or a disconnect record that does not commit (see Deferred actions) can leave state behind.
+Any failure during `VerifyCommandJwt` is fail-closed: no sessions are closed
+and the relay returns the appropriate error. Only an unknown shared-storage
+outcome (described below) can leave deny-set state behind without closing
+sessions; once step 7 succeeds, live sessions are closed immediately even if
+recording a deferred-action disconnect later fails `503` (see Deferred actions).
 
 ### Request
 
@@ -731,13 +734,13 @@ mutation (step 7), simultaneously reserves the `(iss, jti)` replay identity and
 inserts the deny entry — both or neither.  A capacity failure at that step rejects
 `503`; neither the jti nor the deny entry is recorded, and the caller may safely
 retry the same signed command.  A relay that keeps the deny set in shared storage and cannot learn whether its write applied MUST reject `503` `authorization_unavailable` and close no sessions. The `jti` and deny entry may already be recorded, so the caller retries with a freshly signed command (new `jti`), not the same one.
-After step 7 succeeds, a relay that executes deferred actions commits the
-change "Deferred actions" specifies before it closes any connection.  On
-success, the relay MUST close every live connection
+After step 7 succeeds, the relay MUST close every live connection
 registered under the command's issuer (`claims.iss`) whose proven key equals
 `CommandResult.target_pubkey` or whose recorded owner equals
 `CommandResult.target_pubkey`, and whose admitting assertion falls in the
 close scope (see Deny scope), whether or not admission has completed.
+A relay that supports deferred actions MUST then record the disconnect in
+durable storage as specified by "Deferred actions" before answering `200`.
 Disconnect cancellation is terminal: a cancelled in-progress connection MUST NOT
 be subsequently admitted.  This close scan matches the deny
 entry's `target_pubkey` against each connection's proven key and recorded

@@ -109,8 +109,9 @@ pub(crate) struct ProvenCaller {
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
     pub(crate) token_owner: Option<nostr::PublicKey>,
-    /// NIP-FI assertion + durable-storage admission time for deferred actions.
-    pub(crate) deferred_nip_fi: Option<crate::handlers::ingest::DeferredNipFi>,
+    /// Verified NIP-FI assertion + admission timestamps moved from admission so
+    /// `DeferredNipFi` is built lazily only for `kind:30360`.
+    deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
     slot: AccessSlot,
 }
 
@@ -124,22 +125,26 @@ impl ProvenCaller {
     ) -> Self {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
-        let deferred_nip_fi = admission.assertion().map(|a| {
-            crate::handlers::ingest::DeferredNipFi::from_assertion(
-                a,
-                admission.admitted_at_mono(),
-                admission.admitted_at_storage(),
-            )
-        });
-        let (event_id_bytes, signed_at) = admission.into_extra();
+        let ((event_id_bytes, signed_at), deferred_nip_fi_inputs) = admission.into_deferred_parts();
         Self {
             pubkey,
             event_id_bytes,
             signed_at,
             token_owner,
-            deferred_nip_fi,
+            deferred_nip_fi_inputs,
             slot: slot.clone(),
         }
+    }
+
+    /// Build `DeferredNipFi` lazily for `kind:30360` instructions only.
+    pub(crate) fn deferred_nip_fi(&self) -> Option<crate::handlers::ingest::DeferredNipFi> {
+        self.deferred_nip_fi_inputs.as_ref().map(|inputs| {
+            crate::handlers::ingest::DeferredNipFi::from_assertion(
+                &inputs.assertion,
+                inputs.admitted_at_mono,
+                inputs.admitted_at_storage,
+            )
+        })
     }
 
     /// Record the filters the request reads.
@@ -1576,7 +1581,7 @@ async fn submit_event_authed(
                     (None, None)
                 };
                 crate::handlers::ingest::DeferredActionAdmission {
-                    nip_fi: caller.deferred_nip_fi.clone(),
+                    nip_fi: caller.deferred_nip_fi(),
                     nip_oa_auth_tag,
                     admitted_owner,
                 }
@@ -3633,7 +3638,7 @@ pub(crate) mod postgres_tests {
                 event_id_bytes: fresh_nip98_event_id_bytes(),
                 signed_at: None,
                 token_owner: None,
-                deferred_nip_fi: None,
+                deferred_nip_fi_inputs: None,
                 slot: AccessSlot::default(),
             };
             caller.read_artifact(&raw);
@@ -11720,7 +11725,7 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: Some(nostr::Timestamp::now().as_secs()),
                         token_owner: None,
-                        deferred_nip_fi: None,
+                        deferred_nip_fi_inputs: None,
                         slot: AccessSlot::default(),
                     },
                     None,
@@ -11901,7 +11906,7 @@ pub(crate) mod postgres_tests {
                     event_id_bytes: fresh_nip98_event_id_bytes(),
                     signed_at: Some(nostr::Timestamp::now().as_secs()),
                     token_owner: None,
-                    deferred_nip_fi: None,
+                    deferred_nip_fi_inputs: None,
                     slot: AccessSlot::default(),
                 },
                 None,
@@ -12054,7 +12059,7 @@ pub(crate) mod postgres_tests {
                         signed_at: None,
                         token_owner: None,
                         slot: AccessSlot::default(),
-                        deferred_nip_fi: None,
+                        deferred_nip_fi_inputs: None,
                     };
                     query_member_events(&state, &tenant, &body, &caller)
                         .await

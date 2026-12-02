@@ -355,6 +355,15 @@ impl<X> fmt::Debug for NipFiAdmission<X> {
     }
 }
 
+/// Verified NIP-FI assertion and admission timestamps moved out of
+/// [`NipFiAdmission`] without cloning so callers can construct
+/// [`crate::handlers::ingest::DeferredNipFi`] lazily only for `kind:30360`.
+pub(crate) struct DeferredNipFiInputs {
+    pub(crate) assertion: VerifiedAssertion,
+    pub(crate) admitted_at_mono: Option<std::time::Instant>,
+    pub(crate) admitted_at_storage: Option<(i64, i32)>,
+}
+
 impl<X> NipFiAdmission<X> {
     /// The pubkey proven by NIP-98 (and, in Enforce, by assertion pairing).
     ///
@@ -375,13 +384,9 @@ impl<X> NipFiAdmission<X> {
     }
 
     /// Local monotonic instant captured no later than the deny-set check.
+    #[cfg(test)]
     pub(crate) fn admitted_at_mono(&self) -> Option<std::time::Instant> {
         self.admitted_at_mono
-    }
-
-    /// Frozen calibrated storage-clock timestamp for this HTTP admission, if any.
-    pub(crate) fn admitted_at_storage(&self) -> Option<(i64, i32)> {
-        self.admitted_at_storage
     }
 
     /// The owner named by a verified agent assertion (Enforce only). It
@@ -411,6 +416,18 @@ impl<X> NipFiAdmission<X> {
     /// Consume the admission, returning ownership of the side-data.
     pub(crate) fn into_extra(self) -> X {
         self.extra
+    }
+
+    /// Consume the admission, returning the side-data plus the verified
+    /// assertion and admission timestamps (moved without cloning) so callers
+    /// can build `DeferredNipFi` lazily only for `kind:30360`.
+    pub(crate) fn into_deferred_parts(self) -> (X, Option<DeferredNipFiInputs>) {
+        let inputs = self.assertion.map(|assertion| DeferredNipFiInputs {
+            assertion,
+            admitted_at_mono: self.admitted_at_mono,
+            admitted_at_storage: self.admitted_at_storage,
+        });
+        (self.extra, inputs)
     }
 }
 
@@ -594,7 +611,9 @@ where
     if assertion.owner().is_none() || !defer_agent_verdict(&label, proof.pubkey) {
         crate::nip_fi_shadow::record_admit("http", &label);
     }
-    let admitted_at_storage = owner_state.and_then(|s| s.project_storage_admission_time(now_mono));
+    let admitted_at_storage = owner_state
+        .filter(|s| s.config.nip_fi.deferred_actions_enabled)
+        .and_then(|s| s.project_storage_admission_time(now_mono));
     Ok(NipFiAdmission {
         proven_pubkey: proof.pubkey,
         assertion: Some(assertion),

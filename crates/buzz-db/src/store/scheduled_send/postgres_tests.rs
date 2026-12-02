@@ -1356,5 +1356,38 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             Some(InstructionOutcome::Ended),
             "erased instruction must not report Duplicate after send ended"
         );
+
+        // `prune_expired_nip_fi_disconnects` deletes rows once `now >= retain_until_secs`
+        // even if that issuer never sends another disconnect.
+        let retain_until: i64 = sqlx::query_scalar(
+            "SELECT retain_until_secs FROM nip_fi_disconnects WHERE issuer = $1",
+        )
+        .bind(&ser_issuer)
+        .fetch_one(f.db.pool())
+        .await
+        .expect("retain_until_secs");
+        f.db.prune_expired_nip_fi_disconnects(retain_until - 1, 100)
+            .await
+            .expect("prune before expiry");
+        let before_expiry: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
+                .bind(&ser_issuer)
+                .fetch_one(f.db.pool())
+                .await
+                .expect("before_expiry");
+        assert_eq!(before_expiry, 1);
+        assert!(
+            f.db.prune_expired_nip_fi_disconnects(retain_until, 100)
+                .await
+                .expect("prune at expiry")
+                >= 1
+        );
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE issuer = $1")
+                .bind(&ser_issuer)
+                .fetch_one(f.db.pool())
+                .await
+                .expect("remaining");
+        assert_eq!(remaining, 0);
     }
 }

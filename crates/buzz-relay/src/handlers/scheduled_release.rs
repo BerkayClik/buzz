@@ -54,6 +54,9 @@ const FOLLOWER_POLL_EVERY: Duration = Duration::from_secs(15);
 const FAILED_PASS_MIN_PAUSE: Duration = Duration::from_secs(2);
 /// Maximum pause after consecutive failed passes.
 const FAILED_PASS_MAX_PAUSE: Duration = Duration::from_secs(30);
+/// Consecutive pass/unclaimed failures at which the leader steps down so a
+/// healthy standby can take over instead of stalling releases fleet-wide.
+const FAILED_PASS_STEP_DOWN_THRESHOLD: u32 = 5;
 /// Schedules read at a time.
 const PAGE: i64 = 100;
 /// Bounded in-flight releases / status publications per pod so bursts (e.g. top
@@ -371,7 +374,19 @@ pub(crate) async fn run_leader_loop(
                 }
                 let wait = if outcome.had_unclaimed_error {
                     consecutive_failures = consecutive_failures.saturating_add(1);
-                    failed_pass_pause(consecutive_failures, rand::random::<f64>())
+                    if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
+                        if leader.take().is_some() {
+                            record_leader_gauge(false);
+                            warn!(
+                                consecutive_failures,
+                                "scheduled send leader stepping down after consecutive unclaimed failures"
+                            );
+                        }
+                        consecutive_failures = 0;
+                        follower_pause(follower_poll, 1, rand::random::<f64>())
+                    } else {
+                        failed_pass_pause(consecutive_failures, rand::random::<f64>())
+                    }
                 } else {
                     consecutive_failures = 0;
                     leader_poll
@@ -385,7 +400,19 @@ pub(crate) async fn run_leader_loop(
             Err(e) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
-                let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
+                let pause = if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
+                    if leader.take().is_some() {
+                        record_leader_gauge(false);
+                        warn!(
+                            consecutive_failures,
+                            "scheduled send leader stepping down after consecutive pass failures"
+                        );
+                    }
+                    consecutive_failures = 0;
+                    follower_pause(follower_poll, 1, rand::random::<f64>())
+                } else {
+                    failed_pass_pause(consecutive_failures, rand::random::<f64>())
+                };
                 wait_or_wake(pause, &wake, &cancel).await;
             }
         }
@@ -499,6 +526,13 @@ pub(crate) async fn run_pass_with_watermark(
     }
     let retention_succeeded = if retention && !state.scheduled_release_cancel.is_cancelled() {
         let now = clock();
+        if state.config.nip_fi.mode.evaluates() {
+            if let Err(e) = state.db.prune_expired_nip_fi_disconnects(now, 1_000).await {
+                warn!(
+                    "nip-fi expired disconnect prune failed (isolated from release cadence): {e}"
+                );
+            }
+        }
         match state
             .db
             .expire_schedules(now - TEXT_RETENTION, now - STATUS_RETENTION)

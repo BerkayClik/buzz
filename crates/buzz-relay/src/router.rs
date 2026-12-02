@@ -2682,6 +2682,8 @@ mod tests {
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
             deferred_actions_enabled: false,
+            max_disconnect_records_per_issuer:
+                crate::nip_fi_config::DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -4555,6 +4557,8 @@ mod tests {
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
             deferred_actions_enabled: false,
+            max_disconnect_records_per_issuer:
+                crate::nip_fi_config::DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of

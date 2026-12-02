@@ -71,13 +71,12 @@ pub struct DisconnectRequest {
 
 // ── Handler ───────────────────────────────────────────────────────────────────
 
-/// Per-issuer cap on durable NIP-FI deferred-action disconnect records.
-const DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER: i64 = 50_000;
-
 /// `POST /api/nip-fi/disconnect`
 ///
-/// Executes `VerifyCommandJwt`, inserts the deny entry, and closes all live
-/// sessions for the target pubkey across all communities.
+/// Executes `VerifyCommandJwt`, inserts the deny entry, closes all live
+/// sessions for the target pubkey across all communities, and persists the
+/// durable deferred-action disconnect record (fail-closed `503` when
+/// `BUZZ_NIP_FI_DEFERRED_ACTIONS=true`, bounded best-effort otherwise).
 ///
 /// Response contract (from NIP-FI spec):
 ///
@@ -87,6 +86,7 @@ const DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER: i64 = 50_000;
 /// | Missing or invalid command JWT | `401`/`403` | per rejection table |
 /// | Malformed request body or `until` exceeds ceiling | `400` | `"bad request\n"` |
 /// | Deny set at capacity | `503` | `"deny set full\n"` |
+/// | Deferred disconnect record failed/at capacity | `503` | `"disconnect not recorded\n"` |
 ///
 /// The endpoint is NOT a protected HTTP surface.  [NIP-FI.md §HTTP ingress]
 pub async fn disconnect(
@@ -94,13 +94,8 @@ pub async fn disconnect(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response<Body> {
-    disconnect_with_capacity(
-        state,
-        headers,
-        body,
-        DEFERRED_DISCONNECT_CAPACITY_PER_ISSUER,
-    )
-    .await
+    let cap = state.config.nip_fi.max_disconnect_records_per_issuer;
+    disconnect_with_capacity(state, headers, body, cap).await
 }
 
 async fn disconnect_with_capacity(
@@ -222,29 +217,41 @@ async fn disconnect_with_capacity(
             // NIP-FI §Deferred actions: persist one durable disconnect record in
             // `nip_fi_disconnects` (operator-global, never touching tenant tables).
             // Deferred-action executors enforce this record on accept, async sweep,
-            // and execution. On failure or capacity, live sessions are already
-            // closed; return 503 so the issuer retries until durable.
+            // and execution. When `deferred_actions_enabled` is true, recording is
+            // fail-closed (503 so the issuer retries until durable; live sessions
+            // remain closed). When `deferred_actions_enabled` is false (e.g. during
+            // rollout or rollback), attempt a bounded best-effort write so an
+            // unflagged pod still fences pending deferred actions without risking
+            // live disconnect availability.
             // [FI-TRACE-DEFERRED-ACTIONS]
-            if state.config.nip_fi.deferred_actions_enabled && state.config.nip_fi.mode.evaluates()
-            {
+            if state.config.nip_fi.mode.evaluates() {
                 let revoke_through = match cmd.scope {
                     buzz_auth::DenyScope::WholeKey => None,
                     buzz_auth::DenyScope::IssuedThrough(c) => Some(c),
                 };
-                match state
-                    .db
-                    .record_nip_fi_disconnect(
-                        &cmd.caller_iss,
-                        &pubkey_bytes,
-                        revoke_through,
-                        cmd.until.timestamp(),
-                        cmd.until.timestamp_subsec_nanos() as i32,
-                        state.config.nip_fi.max_connection_lifetime_secs as i64,
-                        buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
-                        deferred_disconnect_capacity,
-                    )
-                    .await
-                {
+                let strict = state.config.nip_fi.deferred_actions_enabled;
+                let record_fut = state.db.record_nip_fi_disconnect(
+                    &cmd.caller_iss,
+                    &pubkey_bytes,
+                    revoke_through,
+                    cmd.until.timestamp(),
+                    cmd.until.timestamp_subsec_nanos() as i32,
+                    state.config.nip_fi.max_connection_lifetime_secs as i64,
+                    buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
+                    deferred_disconnect_capacity,
+                );
+                let result = if strict {
+                    record_fut.await
+                } else {
+                    match tokio::time::timeout(std::time::Duration::from_secs(2), record_fut).await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(buzz_db::DbError::InvalidData(
+                            "best-effort deferred disconnect record timed out".to_string(),
+                        )),
+                    }
+                };
+                match result {
                     Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded) => {
                         state.notify_scheduled_send_wake();
                     }
@@ -254,11 +261,16 @@ async fn disconnect_with_capacity(
                             "reason" => "capacity"
                         )
                         .increment(1);
-                        warn!("nip-fi disconnect: deferred disconnect record capacity exceeded (live sessions closed)");
-                        return plain_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "disconnect not recorded\n",
+                        warn!(
+                            strict,
+                            "nip-fi disconnect: deferred disconnect record capacity exceeded (live sessions closed)"
                         );
+                        if strict {
+                            return plain_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "disconnect not recorded\n",
+                            );
+                        }
                     }
                     Err(e) => {
                         metrics::counter!(
@@ -267,12 +279,15 @@ async fn disconnect_with_capacity(
                         )
                         .increment(1);
                         warn!(
+                            strict,
                             "nip-fi disconnect: failed to commit deferred disconnect record (live sessions closed): {e}"
                         );
-                        return plain_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "disconnect not recorded\n",
-                        );
+                        if strict {
+                            return plain_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "disconnect not recorded\n",
+                            );
+                        }
                     }
                 }
             }
@@ -2338,6 +2353,8 @@ pub(crate) mod route_integration_tests {
             max_connection_lifetime_secs: 3600,
             communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
             deferred_actions_enabled: false,
+            max_disconnect_records_per_issuer:
+                crate::nip_fi_config::DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
@@ -5223,6 +5240,8 @@ pub(crate) mod route_integration_tests {
                 max_connection_lifetime_secs: 3600,
                 communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
                 deferred_actions_enabled: false,
+                max_disconnect_records_per_issuer:
+                    crate::nip_fi_config::DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER,
             };
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());

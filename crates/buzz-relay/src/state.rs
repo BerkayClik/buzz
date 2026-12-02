@@ -2584,18 +2584,36 @@ impl AppState {
     /// monotonic-to-storage clock calibration anchor. Best-effort: failures
     /// leave any existing anchor intact and admission falls back to
     /// in-transaction monotonic back-projection once an anchor expires.
+    ///
+    /// Measures round-trip time (`mono_after - mono_before`) and skips
+    /// replacing a still-fresh anchor when a slow sample (> 50 ms RTT) would
+    /// needlessly widen the early bias.
     pub async fn refresh_storage_clock_anchor(&self) {
+        const MAX_CALIBRATION_RTT: std::time::Duration = std::time::Duration::from_millis(50);
+        let mono_before = std::time::Instant::now();
         match self.db.storage_clock_now().await {
             Ok(storage_time) => {
-                let anchor = buzz_db::scheduled_send::StorageClockAnchor {
-                    storage_time,
-                    mono_after: std::time::Instant::now(),
-                };
+                let mono_after = std::time::Instant::now();
+                let rtt = mono_after.saturating_duration_since(mono_before);
                 let mut guard = self
                     .storage_clock_anchor
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                *guard = Some(anchor);
+                let current_is_fresh = guard.is_some_and(|existing| {
+                    mono_after.saturating_duration_since(existing.mono_after)
+                        < buzz_db::scheduled_send::STORAGE_CLOCK_ANCHOR_MAX_AGE / 2
+                });
+                if rtt > MAX_CALIBRATION_RTT && current_is_fresh {
+                    tracing::debug!(
+                        rtt_ms = rtt.as_millis(),
+                        "skipping slow NIP-FI storage clock calibration sample while anchor is fresh"
+                    );
+                    return;
+                }
+                *guard = Some(buzz_db::scheduled_send::StorageClockAnchor {
+                    storage_time,
+                    mono_after,
+                });
             }
             Err(e) => {
                 tracing::warn!("NIP-FI storage clock calibration failed: {e}");

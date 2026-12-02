@@ -309,7 +309,13 @@ pub struct NipFiRelayConfig {
     /// disconnect-record overhead; enable together with
     /// `buzz.relay.scheduled-sends.*`.
     pub deferred_actions_enabled: bool,
+    /// `BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER`: per-issuer cap on
+    /// retained durable rows in `nip_fi_disconnects` (default `50_000`).
+    pub max_disconnect_records_per_issuer: i64,
 }
+
+/// Default per-issuer cap on durable `nip_fi_disconnects` rows.
+pub const DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER: i64 = 50_000;
 
 impl NipFiRelayConfig {
     /// Parse NIP-FI relay configuration from the process environment.
@@ -323,6 +329,7 @@ impl NipFiRelayConfig {
             crate::config::parse_bool("BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS", false)?;
         let deferred_actions_enabled =
             crate::config::parse_bool("BUZZ_NIP_FI_DEFERRED_ACTIONS", false)?;
+        let max_disconnect_records_per_issuer = parse_max_disconnect_records_per_issuer()?;
         if accept_shadow_disconnects && mode != NipFiMode::Enforce {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS requires BUZZ_NIP_FI_MODE=enforce"
@@ -359,6 +366,7 @@ impl NipFiRelayConfig {
                 enforce_percent,
                 accept_shadow_disconnects,
                 deferred_actions_enabled,
+                max_disconnect_records_per_issuer,
             });
         }
 
@@ -579,8 +587,30 @@ impl NipFiRelayConfig {
             enforce_percent,
             accept_shadow_disconnects,
             deferred_actions_enabled,
+            max_disconnect_records_per_issuer,
         })
     }
+}
+
+/// Parse `BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER`, defaulting to
+/// [`DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER`]. Rejects zero/negative or
+/// non-integer values fail-closed.
+fn parse_max_disconnect_records_per_issuer() -> Result<i64, ConfigError> {
+    let raw = match std::env::var("BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => return Ok(DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER),
+    };
+    let parsed: i64 = raw.trim().parse().map_err(|_| {
+        ConfigError::InvalidValue(
+            "BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER must be a positive integer".to_string(),
+        )
+    })?;
+    if parsed <= 0 {
+        return Err(ConfigError::InvalidValue(
+            "BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER must be a positive integer".to_string(),
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Parse and validate `BUZZ_NIP_FI_COMMUNITIES` against `registry`.
@@ -958,6 +988,7 @@ mod tests {
         "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
         "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS",
         "BUZZ_NIP_FI_DEFERRED_ACTIONS",
+        "BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER",
     ];
 
     /// Same-process witness (plain libtest, not nextest): a fixture's
@@ -1016,6 +1047,7 @@ mod tests {
             enforce_percent,
             accept_shadow_disconnects: false,
             deferred_actions_enabled: false,
+            max_disconnect_records_per_issuer: DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER,
         }
     }
 
@@ -2264,9 +2296,18 @@ mod tests {
         let _env = EnvGuard::new(NIP_FI_VARS);
         let default_cfg = NipFiRelayConfig::from_env().expect("default config");
         assert!(!default_cfg.deferred_actions_enabled);
+        assert_eq!(
+            default_cfg.max_disconnect_records_per_issuer,
+            DEFAULT_MAX_DISCONNECT_RECORDS_PER_ISSUER
+        );
 
         std::env::set_var("BUZZ_NIP_FI_DEFERRED_ACTIONS", "true");
+        std::env::set_var("BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER", "100000");
         let enabled_cfg = NipFiRelayConfig::from_env().expect("enabled config");
         assert!(enabled_cfg.deferred_actions_enabled);
+        assert_eq!(enabled_cfg.max_disconnect_records_per_issuer, 100_000);
+
+        std::env::set_var("BUZZ_NIP_FI_MAX_DISCONNECT_RECORDS_PER_ISSUER", "0");
+        assert!(NipFiRelayConfig::from_env().is_err());
     }
 }

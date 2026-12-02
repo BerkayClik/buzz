@@ -53,10 +53,10 @@ pub enum NipFiAdmissionTime {
 /// NIP-FI admission metadata carried by a deferred-action instruction.
 ///
 /// Checked inside the acceptance transaction against durable disconnect records
-/// and stored on `scheduled_sends` so later disconnect commands cancel matching
-/// pending sends atomically across all active communities, and release can
-/// re-check disconnect records if a write-fenced community later aborts back
-/// to `active` (NIP-FI §Deferred actions).
+/// and stored on `scheduled_sends` so the background disconnect sweep cancels
+/// matching pending sends and release-time enforcement re-checks disconnect
+/// records (serialized against `record_nip_fi_disconnect`) before any send can
+/// execute (NIP-FI §Deferred actions).
 #[derive(Clone, Copy, Debug)]
 pub struct NipFiAdmissionContext<'a> {
     /// Issuer (`iss`) that admitted the session or HTTP request.
@@ -997,11 +997,11 @@ macro_rules! bulk_cancel_sql {
 /// statuses are stored later ([`Db::schedules_awaiting_status`]).
 ///
 /// Bulk targets acquire row locks in deterministic `(author, schedule_id)` PK
-/// order so overlapping cancellations (e.g., channel deletion racing a ban or
-/// NIP-FI disconnect) cannot deadlock with `40P01`.
+/// order so overlapping cancellations (e.g., channel deletion racing a ban)
+/// cannot deadlock with `40P01`.
 ///
-/// Call it in the transaction that records the ban, disconnect, or channel
-/// deletion, so that the cancellation and its cause are one change.
+/// Call it in the transaction that records the ban or channel deletion, so
+/// that the cancellation and its cause are one change.
 pub async fn cancel_schedules_in_transaction(
     tx: &mut AdmittedTx,
     target: CancelTarget<'_>,
@@ -1728,6 +1728,7 @@ impl Db {
                         until_secs, until_nanos \
                  FROM nip_fi_disconnects \
                  WHERE id > $2 \
+                   AND retain_until_secs > $3 \
              ) \
              SELECT fenced.community_id, fenced.author, fenced.schedule_id, fenced.generation \
              FROM ( \
@@ -1770,6 +1771,7 @@ impl Db {
         ))
         .bind(limit)
         .bind(after_id)
+        .bind(now)
         .fetch_all(&mut *conn)
         .await?;
         drop(conn);
@@ -1863,6 +1865,30 @@ impl Db {
             max_id,
             drained,
         })
+    }
+
+    /// Prune up to `limit` expired rows from operator-global
+    /// `nip_fi_disconnects` (`retain_until_secs <= now`) in one bounded batch
+    /// so issuers that stop sending disconnects still have expired rows freed.
+    #[datastore_span(name = "prune_expired_nip_fi_disconnects", system = "postgresql")]
+    pub async fn prune_expired_nip_fi_disconnects(&self, now: i64, limit: i64) -> Result<u64> {
+        let mut conn =
+            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        let deleted = sqlx::query(
+            "DELETE FROM nip_fi_disconnects \
+             WHERE id IN ( \
+                 SELECT id FROM nip_fi_disconnects \
+                 WHERE retain_until_secs <= $1 \
+                 ORDER BY id ASC \
+                 LIMIT $2 \
+             )",
+        )
+        .bind(now)
+        .bind(limit)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        Ok(deleted)
     }
 
     /// Apply the retention periods in every community that has something past
