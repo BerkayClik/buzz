@@ -1,6 +1,7 @@
 -- NIP-SL scheduled sends and NIP-FI deferred-action disconnect records.
--- Additive: the relay deployed before this migration lists scheduled_sends as
--- a pending tenant table and reads neither table.
+-- Additive: the currently deployed relay ignores both new tables (and skips
+-- unlisted community_id tables during deletion); Send Later flags default off
+-- until this release is deployed fleet-wide.
 SET LOCAL lock_timeout = '5s';
 
 -- One row per schedule address. Every writer goes through community
