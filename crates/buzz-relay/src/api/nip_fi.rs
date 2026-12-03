@@ -216,104 +216,103 @@ async fn disconnect_with_capacity(
 
             // NIP-FI §Deferred actions: persist one durable disconnect record in
             // `nip_fi_disconnects` (operator-global, never touching tenant tables).
-            // Only Enforce mode (`!mode.observes_only()`) writes durable records
-            // so Shadow disconnects remain strictly isolated from Enforce state.
-            // When `deferred_actions_enabled` is true, recording runs inline and
-            // fails closed (`503` so the issuer retries until durable; live
-            // sessions remain closed). When `deferred_actions_enabled` is false
-            // (e.g. during rollout or rollback), spawn a best-effort write so an
-            // unflagged Enforce pod still fences pending deferred actions without
-            // blocking live disconnects or adding failure metrics.
+            // When `deferred_actions_enabled` is true, any evaluating mode
+            // (`Enforce` or `Shadow`) records inline and fails closed (`503` so
+            // the issuer retries until durable; live sessions remain closed).
+            // When `deferred_actions_enabled` is false (e.g. during rollout or
+            // rollback), `Enforce` pods still spawn a bounded best-effort write
+            // without blocking live disconnects or adding failure metrics, while
+            // `Shadow` stays strictly isolated.
             // [FI-TRACE-DEFERRED-ACTIONS]
-            if mode.evaluates() && !mode.observes_only() {
+            if mode.evaluates() && state.config.nip_fi.deferred_actions_enabled {
                 let revoke_through = match cmd.scope {
                     buzz_auth::DenyScope::WholeKey => None,
                     buzz_auth::DenyScope::IssuedThrough(c) => Some(c),
                 };
-                if state.config.nip_fi.deferred_actions_enabled {
-                    match state
-                        .db
-                        .record_nip_fi_disconnect(
-                            &cmd.caller_iss,
+                match state
+                    .db
+                    .record_nip_fi_disconnect(
+                        &cmd.caller_iss,
+                        &pubkey_bytes,
+                        revoke_through,
+                        cmd.until.timestamp(),
+                        cmd.until.timestamp_subsec_nanos() as i32,
+                        state.config.nip_fi.max_connection_lifetime_secs as i64,
+                        buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
+                        deferred_disconnect_capacity,
+                    )
+                    .await
+                {
+                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded) => {
+                        state.notify_scheduled_send_wake();
+                    }
+                    Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {
+                        metrics::counter!(
+                            "buzz_nip_fi_deferred_disconnect_failures_total",
+                            "reason" => "capacity"
+                        )
+                        .increment(1);
+                        warn!("nip-fi disconnect: deferred disconnect record capacity exceeded (live sessions closed)");
+                        return plain_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "disconnect not recorded\n",
+                        );
+                    }
+                    Err(e) => {
+                        metrics::counter!(
+                            "buzz_nip_fi_deferred_disconnect_failures_total",
+                            "reason" => "storage"
+                        )
+                        .increment(1);
+                        warn!(
+                            "nip-fi disconnect: failed to commit deferred disconnect record (live sessions closed): {e}"
+                        );
+                        return plain_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "disconnect not recorded\n",
+                        );
+                    }
+                }
+            } else if mode.evaluates() && !mode.observes_only() {
+                let revoke_through = match cmd.scope {
+                    buzz_auth::DenyScope::WholeKey => None,
+                    buzz_auth::DenyScope::IssuedThrough(c) => Some(c),
+                };
+                let state_bg = Arc::clone(&state);
+                let issuer = cmd.caller_iss.clone();
+                let until_secs = cmd.until.timestamp();
+                let until_nanos = cmd.until.timestamp_subsec_nanos() as i32;
+                let max_lifetime = state.config.nip_fi.max_connection_lifetime_secs as i64;
+                state.nip_fi_publish_tasks.spawn(async move {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        state_bg.db.record_nip_fi_disconnect(
+                            &issuer,
                             &pubkey_bytes,
                             revoke_through,
-                            cmd.until.timestamp(),
-                            cmd.until.timestamp_subsec_nanos() as i32,
-                            state.config.nip_fi.max_connection_lifetime_secs as i64,
+                            until_secs,
+                            until_nanos,
+                            max_lifetime,
                             buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
                             deferred_disconnect_capacity,
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
-                        Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded) => {
-                            state.notify_scheduled_send_wake();
+                        Ok(Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded)) => {
+                            state_bg.notify_scheduled_send_wake();
                         }
-                        Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity) => {
-                            metrics::counter!(
-                                "buzz_nip_fi_deferred_disconnect_failures_total",
-                                "reason" => "capacity"
-                            )
-                            .increment(1);
-                            warn!("nip-fi disconnect: deferred disconnect record capacity exceeded (live sessions closed)");
-                            return plain_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "disconnect not recorded\n",
-                            );
+                        Ok(Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity)) => {
+                            warn!("nip-fi disconnect: best-effort deferred disconnect record capacity exceeded");
                         }
-                        Err(e) => {
-                            metrics::counter!(
-                                "buzz_nip_fi_deferred_disconnect_failures_total",
-                                "reason" => "storage"
-                            )
-                            .increment(1);
-                            warn!(
-                                "nip-fi disconnect: failed to commit deferred disconnect record (live sessions closed): {e}"
-                            );
-                            return plain_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "disconnect not recorded\n",
-                            );
+                        Ok(Err(e)) => {
+                            warn!("nip-fi disconnect: best-effort deferred disconnect record failed: {e}");
+                        }
+                        Err(_) => {
+                            warn!("nip-fi disconnect: best-effort deferred disconnect record timed out");
                         }
                     }
-                } else {
-                    let state_bg = Arc::clone(&state);
-                    let issuer = cmd.caller_iss.clone();
-                    let until_secs = cmd.until.timestamp();
-                    let until_nanos = cmd.until.timestamp_subsec_nanos() as i32;
-                    let max_lifetime = state.config.nip_fi.max_connection_lifetime_secs as i64;
-                    state.nip_fi_publish_tasks.spawn(async move {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            state_bg.db.record_nip_fi_disconnect(
-                                &issuer,
-                                &pubkey_bytes,
-                                revoke_through,
-                                until_secs,
-                                until_nanos,
-                                max_lifetime,
-                                buzz_db::scheduled_send::MAX_DEFERRED_HORIZON_SECS,
-                                deferred_disconnect_capacity,
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(Ok(buzz_db::scheduled_send::DisconnectRecordOutcome::Recorded)) => {
-                                state_bg.notify_scheduled_send_wake();
-                            }
-                            Ok(Ok(
-                                buzz_db::scheduled_send::DisconnectRecordOutcome::AtCapacity,
-                            )) => {
-                                warn!("nip-fi disconnect: best-effort deferred disconnect record capacity exceeded");
-                            }
-                            Ok(Err(e)) => {
-                                warn!("nip-fi disconnect: best-effort deferred disconnect record failed: {e}");
-                            }
-                            Err(_) => {
-                                warn!("nip-fi disconnect: best-effort deferred disconnect record timed out");
-                            }
-                        }
-                    });
-                }
+                });
             }
 
             count_disconnect_event(mode, "buzz_nip_fi_disconnect_total", "admin", "accepted", 1);
